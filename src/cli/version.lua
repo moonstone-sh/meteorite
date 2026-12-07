@@ -3,10 +3,10 @@
 --- generated app manifest read it from here. moonstone.toml's [package]
 --- version must match (tests/version.lua checks).
 local version = {
-  release = "0.8.0",
+  release = "0.9.0",
 }
 
---- The caret constraint on this release ("^0.8.0").
+--- The caret constraint on this release ("^0.9.0").
 function version.constraint()
   return "^" .. version.release
 end
