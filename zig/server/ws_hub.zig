@@ -1,4 +1,4 @@
-//! Topic hub for WebSocket (and later SSE) connections, backend-neutral.
+//! Topic hub for WebSocket and SSE connections, backend-neutral.
 //!
 //! Connections register a `Sink` under an id and subscribe it to topics; any
 //! handler on any thread can `publish` to a topic. Delivery never happens under
@@ -15,7 +15,8 @@ pub const ConnectionId = u64;
 
 pub const Sink = struct {
     ptr: *anyopaque,
-    send: *const fn (ptr: *anyopaque, kind: MessageKind, data: []const u8) anyerror!void,
+    /// `topic` lets a sink label the message (SSE uses it as the event name).
+    send: *const fn (ptr: *anyopaque, topic: []const u8, kind: MessageKind, data: []const u8) anyerror!void,
     /// Reference counting so a publish in flight keeps the connection alive.
     retain: *const fn (ptr: *anyopaque) void,
     release: *const fn (ptr: *anyopaque) void,
@@ -122,7 +123,7 @@ pub const Hub = struct {
         }
         var result: PublishResult = .{};
         for (targets.items) |sink| {
-            if (sink.send(sink.ptr, kind, data)) |_| {
+            if (sink.send(sink.ptr, topic, kind, data)) |_| {
                 result.delivered += 1;
             } else |_| {
                 result.failed += 1;
@@ -145,7 +146,8 @@ const FakeConn = struct {
     fn sink(self: *FakeConn) Sink {
         return .{ .ptr = self, .send = send, .retain = retain, .release = release };
     }
-    fn send(ptr: *anyopaque, kind: MessageKind, data: []const u8) anyerror!void {
+    fn send(ptr: *anyopaque, topic: []const u8, kind: MessageKind, data: []const u8) anyerror!void {
+        _ = topic;
         const self: *FakeConn = @ptrCast(@alignCast(ptr));
         if (self.fail) return error.SendTimeout;
         try self.received.append(testing.allocator, if (kind == .text) 'T' else 'B');

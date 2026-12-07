@@ -295,17 +295,47 @@ pub fn respondBytesWithHeaders(req: *Request, status: u16, content_type: []const
 // --- Minimal streaming response primitive -----------------------------
 // See std_http.zig's copy of this comment for the full rationale.
 pub fn beginStream(req: *Request, status: u16, content_type: []const u8) !void {
+    return beginStreamWith(req, status, content_type, null, &.{});
+}
+
+/// Sends the response head for a streamed body: `content-length` when the
+/// length is known (write with `writeBody`, finish with `endFixed`), chunked
+/// otherwise (`writeChunk`, `endStream`). Headers must already be validated.
+pub fn beginStreamWith(req: *Request, status: u16, content_type: []const u8, content_length: ?u64, extra_headers: []const proto.Header) !void {
     req.status_code = status;
     const reason = reasonFromCode(status);
     const connection = if (req.inner.head.keep_alive) "keep-alive" else "close";
     const date = http_date.formatHttpDate(req.date_seconds);
     var header_buffer: [4096]u8 = undefined;
     var stream = std.Io.Writer.fixed(&header_buffer);
-    try stream.print("HTTP/1.1 {s}\r\ncontent-type: {s}\r\ntransfer-encoding: chunked\r\nconnection: {s}\r\ndate: {s}\r\n\r\n", .{ reason, content_type, connection, date });
+    try stream.print("HTTP/1.1 {s}\r\ncontent-type: {s}\r\n", .{ reason, content_type });
+    if (content_length) |length| {
+        try stream.print("content-length: {d}\r\n", .{length});
+    } else {
+        try stream.writeAll("transfer-encoding: chunked\r\n");
+    }
+    try stream.print("connection: {s}\r\ndate: {s}\r\n", .{ connection, date });
+    for (extra_headers) |header_item| try stream.print("{s}: {s}\r\n", .{ header_item.name, header_item.value });
+    try stream.writeAll("\r\n");
     const headers = stream.buffered();
     try req.writer.interface.writeAll(headers);
     try req.writer.interface.flush();
     proto.add(&counters.bytes_written, headers.len);
+}
+
+/// Body bytes of a fixed-length stream, written as they are.
+pub fn writeBody(req: *Request, bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    try req.writer.interface.writeAll(bytes);
+    try req.writer.interface.flush();
+    proto.add(&counters.bytes_written, bytes.len);
+}
+
+/// Ends a fixed-length stream (all `content-length` bytes written).
+pub fn endFixed(req: *Request) !void {
+    try req.writer.interface.flush();
+    proto.inc(&counters.requests_served);
+    req.close_after_response = !req.inner.head.keep_alive;
 }
 
 pub fn writeChunk(req: *Request, chunk: []const u8) !void {

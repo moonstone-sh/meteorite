@@ -230,7 +230,8 @@ pub const Session = struct {
     fn sink(self: *Session) hub_mod.Sink {
         return .{ .ptr = self, .send = sinkSend, .retain = sinkRetain, .release = sinkRelease };
     }
-    fn sinkSend(ptr: *anyopaque, kind: ws.MessageKind, data: []const u8) anyerror!void {
+    fn sinkSend(ptr: *anyopaque, topic: []const u8, kind: ws.MessageKind, data: []const u8) anyerror!void {
+        _ = topic;
         const self: *Session = @ptrCast(@alignCast(ptr));
         return self.send(kind, data);
     }

@@ -124,7 +124,8 @@ end)
 ```
 
 `ctx:publish(topic, data[, "text"|"binary"])` returns how many connections
-received the message. Topics are process-wide and in memory: they do not
+received the message. Server-Sent Events streams subscribe to the same
+topics (`docs/streaming.md`). Topics are process-wide and in memory: they do not
 cross processes or machines. Delivery happens outside the hub lock; a
 connection whose send blocks longer than `send_timeout_ms` is closed.
 

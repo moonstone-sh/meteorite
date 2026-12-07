@@ -373,6 +373,21 @@ pub fn writeChunk(req: *Request, chunk: []const u8) !void {
     return error.StreamingUnsupported;
 }
 
+pub fn beginStreamWith(req: *Request, status: u16, content_type: []const u8, content_length: ?u64, extra_headers: []const proto.Header) !void {
+    _ = .{ req, status, content_type, content_length, extra_headers };
+    return error.StreamingUnsupported;
+}
+
+pub fn writeBody(req: *Request, bytes: []const u8) !void {
+    _ = .{ req, bytes };
+    return error.StreamingUnsupported;
+}
+
+pub fn endFixed(req: *Request) !void {
+    _ = req;
+    return error.StreamingUnsupported;
+}
+
 pub fn endStream(req: *Request) !void {
     _ = req;
     return error.StreamingUnsupported;
