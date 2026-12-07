@@ -73,8 +73,9 @@ function graph_zig.emit(graph, output)
     "pub const PluginDescriptor = struct { id: []const u8, kind: []const u8, handler: PluginHandler = .none };",
     "pub const MessageProjection = struct { name: []const u8, pattern: []const u8, slash_alias: []const u8 = \"\", source: []const u8 = \"inferred\", params: []const []const u8 = &.{} };",
     "pub const HttpProjection = struct { method: Method, path: []const u8 };",
+    "pub const MultipartSpec = struct { enabled: bool = false, max_parts: u32 = 0, max_field_bytes: usize = 0, max_file_bytes: u64 = 0, max_body_bytes: u64 = 0, temp_dir: []const u8 = \"\" };",
     "pub const WebSocketSpec = struct { enabled: bool = false, max_message_bytes: usize = 1048576, max_frame_bytes: usize = 1048576, ping_interval_ms: u32 = 25000, idle_timeout_ms: u32 = 60000, send_timeout_ms: u32 = 10000, max_connections: u32 = 1024 };",
-    "pub const Route = struct { id: []const u8, canonical_id: []const u8 = \"\", method: Method, raw_path: []const u8, http: HttpProjection, message: MessageProjection, path: []const Segment, params: []const ParamSpec, query: []const ParamSpec, validation: ValidationSpec = .{}, memory: RouteMemory, max_body_bytes: usize, request_arena_bytes: usize, handler: Handler, pipeline: []const PipelineStage = &.{}, runtime: RouteRuntime = .{}, execution: RouteExecution = .{}, capabilities: []const CapabilityRef = &.{}, scope: RouteScope = .{}, websocket: WebSocketSpec = .{} };",
+    "pub const Route = struct { id: []const u8, canonical_id: []const u8 = \"\", method: Method, raw_path: []const u8, http: HttpProjection, message: MessageProjection, path: []const Segment, params: []const ParamSpec, query: []const ParamSpec, validation: ValidationSpec = .{}, memory: RouteMemory, max_body_bytes: usize, request_arena_bytes: usize, handler: Handler, pipeline: []const PipelineStage = &.{}, runtime: RouteRuntime = .{}, execution: RouteExecution = .{}, capabilities: []const CapabilityRef = &.{}, scope: RouteScope = .{}, websocket: WebSocketSpec = .{}, multipart: MultipartSpec = .{} };",
     "",
   }
   graph_patterns.emit_pattern_tables(graph, lines, output)

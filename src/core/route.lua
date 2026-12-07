@@ -91,7 +91,7 @@ end
 ---@param handler any  Handler (string, function, or table)
 ---@return table  Route declaration
 function route.declare(method, path, options, handler)
-  contract.reject_unsupported_body_features(options, method .. " " .. tostring(path))
+  local multipart = contract.multipart_spec(options, method .. " " .. tostring(path), method)
   local json_body = options.json or options.json_body or (options.body and options.body.json) or {}
   local json_contract = type(json_body) == "table" and json_body._meteorite_contract_input and json_body or nil
   local memory = options.memory or {}
@@ -120,6 +120,7 @@ function route.declare(method, path, options, handler)
     message = options.message,
     message_source = options.message_source,
     websocket = options.websocket,
+    multipart = multipart,
     scope = options.scope or root_scope(),
     handler = handler_shape(handler),
     source = source_info(4),
@@ -423,6 +424,16 @@ local function validate_backend_resource_contracts(nodes, backend)
     "response.etag",
   }
   for _, route_node in ipairs(nodes or {}) do
+    if route_node.multipart then
+      error(table.concat({
+        "backend-incompatible multipart route",
+        "",
+        "backend: " .. tostring(backend),
+        "route: " .. tostring(route_node.method) .. " " .. tostring(route_node.raw_path),
+        "",
+        "hint: multipart uploads need an HTTP backend (fast_http, std_http or ipc_unixsocket_http); see docs/multipart.md.",
+      }, "\n"), 0)
+    end
     for _, stage in ipairs(route_node.pipeline or {}) do
       local resource = list_touches(stage.reads, http_only) or list_touches(stage.writes, http_only)
       if resource then
@@ -550,6 +561,7 @@ function route.normalize_app(app, opts)
       scope = scope_model.snapshot(declaration.scope or root_scope()),
       memory = memory,
       websocket = declaration.websocket,
+      multipart = declaration.multipart,
       source = declaration.source,
       policy = declaration.policy,
       source_form = declaration.source_form or "legacy_signature",

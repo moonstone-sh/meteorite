@@ -254,6 +254,39 @@ pub fn readBody(req: *Request, allocator: std.mem.Allocator, max_bytes: usize) !
     return req.body_cache.?;
 }
 
+/// Declared body length; null for chunked bodies (not supported).
+pub fn bodyLength(req: *Request) ?u64 {
+    if (req.inner.head.transfer_encoding != .none) return null;
+    return req.inner.head.content_length orelse 0;
+}
+
+/// The request body as a stream that ends with the body (multipart uploads,
+/// docs/multipart.md). Answers `Expect: 100-continue` first. Call once, then
+/// `bodyStreamDone` with whether the stream was read to its end.
+pub fn bodyStream(req: *Request, buffer: []u8) !*Io.Reader {
+    req.body_cache = &.{};
+    if (req.inner.head.expect) |expect| {
+        if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) return error.ExpectationFailed;
+        return req.inner.readerExpectContinue(buffer);
+    }
+    return req.inner.readerExpectNone(buffer);
+}
+
+/// The body will not be read (e.g. a guard answered before an upload sent
+/// with `Expect: 100-continue`, whose client holds the body back): close.
+pub fn abandonBody(req: *Request) void {
+    req.close_after_response = true;
+}
+
+/// A body stream that stopped early leaves bytes on the socket: close.
+pub fn bodyStreamDone(req: *Request, complete: bool) void {
+    if (complete) {
+        proto.add(&counters.bytes_read, req.inner.head.content_length orelse 0);
+    } else {
+        req.close_after_response = true;
+    }
+}
+
 pub fn respondText(req: *Request, status: u16, body: []const u8) !void {
     if (method(req) != .HEAD and status == 200 and std.mem.eql(u8, body, "ok")) return respondRawOk(req);
     try respondBytes(req, status, "text/plain; charset=utf-8", body);

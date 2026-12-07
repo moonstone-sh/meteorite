@@ -53,6 +53,13 @@ function graph_routes.route_execution_zig(route)
   return ".{ .class = ." .. route.execution.class .. ", .may_block = " .. tostring(route.execution.may_block) .. ", .requires_lua = " .. tostring(route.execution.requires_lua) .. ", .requires_worker_pool = " .. tostring(route.execution.requires_worker_pool) .. " }"
 end
 
+--- `, .multipart = .{ ... }` for multipart routes, "" otherwise.
+function graph_routes.route_multipart_zig(route)
+  local mp = route.multipart
+  if not mp then return "" end
+  return ", .multipart = .{ .enabled = true, .max_parts = " .. mp.max_parts .. ", .max_field_bytes = " .. mp.max_field_bytes .. ", .max_file_bytes = " .. mp.max_file_bytes .. ", .max_body_bytes = " .. mp.max_body_bytes .. ", .temp_dir = " .. helpers.zig_string(mp.temp_dir or "") .. " }"
+end
+
 --- `, .websocket = .{ ... }` for WebSocket routes, "" otherwise.
 function graph_routes.route_websocket_zig(route)
   local w = route.websocket
@@ -198,7 +205,7 @@ function graph_routes.route_module_content(route)
     pipeline_zig = table.concat(stage_lines, "\n")
   end
   local message = route.message or { name = route.id, pattern = route.id, slash_alias = route.id, source = "inferred" }
-  lines[#lines + 1] = "    return .{ .id = " .. helpers.zig_string(route.id) .. ", .canonical_id = " .. helpers.zig_string(route.canonical_id or ("route." .. tostring(message.name))) .. ", .method = ." .. route.method .. ", .raw_path = " .. helpers.zig_string(route.raw_path) .. ", .http = .{ .method = ." .. route.method .. ", .path = " .. helpers.zig_string(route.raw_path) .. " }, .message = .{ .name = " .. helpers.zig_string(message.name) .. ", .pattern = " .. helpers.zig_string(message.pattern or message.name) .. ", .slash_alias = " .. helpers.zig_string(message.slash_alias or tostring(message.name):gsub("%.", "/")) .. ", .source = " .. helpers.zig_string(message.source or "inferred") .. ", .params = &data.message_params }, .path = &data.segments, .params = &data.params, .query = &data.query, .validation = .{ .headers = &data.validation_headers, .cookies = &data.validation_cookies, .json_body = &data.validation_json_body, .form_body = &data.validation_form_body }, .memory = " .. graph_routes.route_memory_zig(route) .. ", .max_body_bytes = " .. route.memory.max_body_bytes .. ", .request_arena_bytes = " .. route.memory.request_arena_bytes .. ", .handler = " .. graph_routes.route_handler_zig(route) .. ", .pipeline = &data.pipeline, .runtime = " .. graph_routes.route_runtime_zig(route) .. ", .execution = " .. graph_routes.route_execution_zig(route) .. ", .capabilities = &data.capabilities, .scope = " .. scope_zig .. graph_routes.route_websocket_zig(route) .. " };"
+  lines[#lines + 1] = "    return .{ .id = " .. helpers.zig_string(route.id) .. ", .canonical_id = " .. helpers.zig_string(route.canonical_id or ("route." .. tostring(message.name))) .. ", .method = ." .. route.method .. ", .raw_path = " .. helpers.zig_string(route.raw_path) .. ", .http = .{ .method = ." .. route.method .. ", .path = " .. helpers.zig_string(route.raw_path) .. " }, .message = .{ .name = " .. helpers.zig_string(message.name) .. ", .pattern = " .. helpers.zig_string(message.pattern or message.name) .. ", .slash_alias = " .. helpers.zig_string(message.slash_alias or tostring(message.name):gsub("%.", "/")) .. ", .source = " .. helpers.zig_string(message.source or "inferred") .. ", .params = &data.message_params }, .path = &data.segments, .params = &data.params, .query = &data.query, .validation = .{ .headers = &data.validation_headers, .cookies = &data.validation_cookies, .json_body = &data.validation_json_body, .form_body = &data.validation_form_body }, .memory = " .. graph_routes.route_memory_zig(route) .. ", .max_body_bytes = " .. route.memory.max_body_bytes .. ", .request_arena_bytes = " .. route.memory.request_arena_bytes .. ", .handler = " .. graph_routes.route_handler_zig(route) .. ", .pipeline = &data.pipeline, .runtime = " .. graph_routes.route_runtime_zig(route) .. ", .execution = " .. graph_routes.route_execution_zig(route) .. ", .capabilities = &data.capabilities, .scope = " .. scope_zig .. graph_routes.route_websocket_zig(route) .. graph_routes.route_multipart_zig(route) .. " };"
   lines[#lines + 1] = "}"
   return table.concat(lines, "\n") .. "\n"
 end

@@ -42,25 +42,64 @@
 local contract = {}
 local hooks = require("core.hooks")
 
-local function unsupported_multipart(route_label)
-  local lines = {
-    "Meteorite does not support multipart form parsing in the current service-layer release.",
+local MULTIPART_REQUIRED = { "max_parts", "max_field_bytes", "max_file_bytes", "max_body_bytes" }
+local MULTIPART_KNOWN = { max_parts = true, max_field_bytes = true, max_file_bytes = true, max_body_bytes = true, temp_dir = true }
+local MULTIPART_METHODS = { POST = true, PUT = true, PATCH = true }
+
+local function multipart_error(route_label, message)
+  error(table.concat({
+    "multipart route error" .. (route_label and (": " .. route_label) or ""),
     "",
-    "Reason: multipart requires explicit per-route limits, temp-file policy, streaming/backpressure semantics, filename sanitization, and cleanup guarantees that are P1 design work rather than P0 release behavior.",
-    "Hint: use raw ctx:body() with route body limits for small payloads, or put uploads behind an external upload service until the multipart parser contract is implemented.",
-  }
-  if route_label then table.insert(lines, 2, "route: " .. route_label) end
-  error(table.concat(lines, "\n"))
+    message,
+    "",
+    "expected: multipart = { max_parts = 8, max_field_bytes = 4096, max_file_bytes = 64 * 1024 * 1024, max_body_bytes = 65 * 1024 * 1024[, temp_dir = \"...\"] }",
+    "see docs/multipart.md",
+  }, "\n"), 0)
 end
 
-function contract.reject_unsupported_body_features(opts, route_label)
-  if type(opts) ~= "table" then return end
-  if opts.multipart ~= nil or opts.multipart_body ~= nil then
-    unsupported_multipart(route_label)
+--- The validated multipart spec of a route declaration, or nil. Every limit
+--- is required: uploads have no safe defaults.
+---@param opts table
+---@param route_label? string
+---@param method? string
+---@return table|nil
+function contract.multipart_spec(opts, route_label, method)
+  if type(opts) ~= "table" then return nil end
+  if opts.multipart_body ~= nil then
+    multipart_error(route_label, "unknown option `multipart_body`; use `multipart`")
   end
+  local given = opts.multipart
   if type(opts.body) == "table" and opts.body.multipart ~= nil then
-    unsupported_multipart(route_label)
+    if given ~= nil then multipart_error(route_label, "declare multipart once (`multipart` or `body.multipart`)") end
+    given = opts.body.multipart
   end
+  if given == nil then return nil end
+  if type(given) ~= "table" then multipart_error(route_label, "multipart options must be a table") end
+  if method and not MULTIPART_METHODS[method] then
+    multipart_error(route_label, "multipart bodies are accepted on POST, PUT and PATCH routes, not " .. tostring(method))
+  end
+  for key in pairs(given) do
+    if not MULTIPART_KNOWN[key] then multipart_error(route_label, "unknown multipart option: " .. tostring(key)) end
+  end
+  local spec = { enabled = true, temp_dir = given.temp_dir or "" }
+  for _, key in ipairs(MULTIPART_REQUIRED) do
+    local value = given[key]
+    if value == nil then multipart_error(route_label, "missing required multipart limit: " .. key) end
+    if type(value) ~= "number" or value < 1 or value ~= math.floor(value) then
+      multipart_error(route_label, "multipart " .. key .. " must be a positive integer")
+    end
+    spec[key] = math.tointeger(value)
+  end
+  if spec.max_file_bytes > spec.max_body_bytes then
+    multipart_error(route_label, "max_file_bytes cannot exceed max_body_bytes")
+  end
+  if type(spec.temp_dir) ~= "string" then multipart_error(route_label, "multipart temp_dir must be a string") end
+  return spec
+end
+
+--- Validates multipart options early (declaration time) without keeping them.
+function contract.reject_unsupported_body_features(opts, route_label, method)
+  contract.multipart_spec(opts, route_label, method)
 end
 
 --- @class StageContract

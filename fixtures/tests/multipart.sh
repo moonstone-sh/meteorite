@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Multipart upload acceptance: builds fixtures/apps/upload-service per
+# backend/strategy and runs fixtures/tests/multipart_client.py against it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+export MOONSTONE_HOME="${MOONSTONE_HOME:-$ROOT/.moonstone-home}"
+PORT="${UPLOAD_FIXTURE_PORT:-18433}"
+OUT="$(mktemp -d)"
+FIXTURE=".meteorite/upload-fixture"
+source "$ROOT/fixtures/tests/cleanup.sh"
+# Pass e.g. METEORITE_TEST_TARGET=x86_64-linux-gnu where the host linker needs it.
+target_args=()
+[[ -n "${METEORITE_TEST_TARGET:-}" ]] && target_args=(-Dtarget="$METEORITE_TEST_TARGET")
+
+# The routes' temp_dir must exist and start empty (the test checks it stays so).
+mkdir -p "$FIXTURE/tmp" "$FIXTURE/saved"
+find "$FIXTURE/tmp" -mindepth 1 -maxdepth 1 -name 'meteorite-upload-*' -delete
+
+start_server() {
+  local name="$1"
+  shift
+  zig build \
+    -Dgraph-input=fixtures/apps/upload-service/src/main.lua \
+    -Dgraph-output=".meteorite/graph/upload-$name" \
+    -Dmode=hybrid "${target_args[@]}" "$@" \
+    -- "$OUT/server-$name" >"$OUT/build-$name.log" 2>&1 || { cat "$OUT/build-$name.log" >&2; exit 1; }
+  UPLOAD_FIXTURE_PORT="$PORT" "$OUT/server-$name" >"$OUT/server-$name.log" 2>&1 &
+  SERVER_PID=$!
+  register_pid "$SERVER_PID"
+  for _ in $(seq 1 100); do
+    curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return
+    sleep 0.1
+  done
+}
+
+stop_server() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+}
+
+for variant in "threaded" "pool -Dfast-http-strategy=pool -Dfast-http-workers=8"; do
+  read -r name flags <<<"$variant"
+  echo "== multipart: $name"
+  # shellcheck disable=SC2086
+  start_server "$name" $flags
+  python3 -I fixtures/tests/multipart_client.py "$PORT" "$SERVER_PID" "$FIXTURE" || { tail -20 "$OUT/server-$name.log" >&2; exit 1; }
+  stop_server
+done
+
+# std_http: same parser through std.http's body reader (curl sends Expect: 100-continue past 1 MiB).
+echo "== multipart: std_http"
+start_server std -Dbackend=std_http
+head -c $((3 * 1024 * 1024)) /dev/urandom >"$OUT/pack.bin"
+reply="$(curl -fsS -F title=std -F keep=yes -F "pack=@$OUT/pack.bin;filename=std.mrpack;type=application/zip" "http://127.0.0.1:$PORT/upload")"
+[[ "$reply" == $'field title=std\nfield keep=yes\nfile pack std.mrpack application/zip 3145728' ]]
+cmp -s "$OUT/pack.bin" "$FIXTURE/saved/std.mrpack"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -F "f=@$OUT/pack.bin" "http://127.0.0.1:$PORT/zig/upload")" == "413" ]]
+[[ -z "$(ls -A "$FIXTURE/tmp")" ]]
+stop_server
+echo "  ok    std_http: upload saved intact (100-continue), 413 over the limit, no temp files"
+echo "PASS: multipart acceptance"

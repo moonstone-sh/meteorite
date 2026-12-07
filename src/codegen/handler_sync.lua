@@ -142,6 +142,25 @@ function handler_sync.emit_ctx_zig(graph, output)
     "    pub fn closed(self: Sse) bool { return self.vtable.sse_closed(self.raw); }",
     "};",
     "",
+    "pub const FormField = struct { name: []const u8, value: []const u8 };",
+    "/// An uploaded file, stored in a temp file that is deleted after the request unless saved.",
+    "pub const FormFile = struct { field: []const u8, filename: []const u8, content_type: []const u8, size: u64, path: []const u8 };",
+    "/// A multipart form (docs/multipart.md); valid for the request.",
+    "pub const Form = struct {",
+    "    raw: *anyopaque,",
+    "    vtable: *const VTable,",
+    "    fields: []const FormField,",
+    "    files: []const FormFile,",
+    "",
+    "    /// First value of a field.",
+    "    pub fn field(self: Form, name: []const u8) ?[]const u8 {",
+    "        for (self.fields) |f| if (std.mem.eql(u8, f.name, name)) return f.value;",
+    "        return null;",
+    "    }",
+    "    /// Moves `files[index]` to `dest`; it is then kept after the request.",
+    "    pub fn save(self: Form, index: usize, dest: []const u8) !void { return self.vtable.form_save(self.raw, index, dest); }",
+    "};",
+    "",
     "const VTable = struct {",
     "    method: *const fn (*anyopaque) []const u8,",
     "    path: *const fn (*anyopaque) []const u8,",
@@ -183,6 +202,8 @@ function handler_sync.emit_ctx_zig(graph, output)
     "    sse_unsubscribe: *const fn (*anyopaque, []const u8) anyerror!void,",
     "    sse_next: *const fn (*anyopaque, ?u32) anyerror!?SseMessage,",
     "    sse_closed: *const fn (*anyopaque) bool,",
+    "    form: *const fn (*anyopaque) anyerror!Form,",
+    "    form_save: *const fn (*anyopaque, usize, []const u8) anyerror!void,",
     "};",
     "",
     "fn VTableFor(comptime RawPtr: type) type {",
@@ -243,7 +264,19 @@ function handler_sync.emit_ctx_zig(graph, output)
     "            return .{ .topic = next_message.topic, .data = next_message.data, .kind = if (next_message.kind == .binary) .binary else .text };",
     "        }",
     "        fn sseClosed(ptr: *anyopaque) bool { if (comptime !has_sse) return true; return cast(ptr).sseClosed(); }",
-    "        pub const value = VTable{ .method = method, .path = path, .param = param, .message = message, .metadata = metadata, .peer = peer, .query = query, .header = header, .request_id = requestId, .body = body, .text = text, .text_with_headers = textWithHeaders, .bytes = bytes, .bytes_with_headers = bytesWithHeaders, .json = json, .json_with_headers = jsonWithHeaders, .empty = empty, .empty_with_headers = emptyWithHeaders, .redirect = redirect, .set_cookie = setCookie, .ws_event = wsEvent, .ws_id = wsId, .ws_send = wsSend, .ws_close = wsClose, .ws_subscribe = wsSubscribe, .ws_unsubscribe = wsUnsubscribe, .ws_get = wsGet, .ws_set = wsSet, .publish = publish, .stream_begin = streamBegin, .stream_write = streamWrite, .stream_end = streamEnd, .send_file = sendFile, .sse_begin = sseBegin, .sse_send = sseSend, .sse_comment = sseComment, .sse_subscribe = sseSubscribe, .sse_unsubscribe = sseUnsubscribe, .sse_next = sseNext, .sse_closed = sseClosed };",
+    "        const has_form = @hasDecl(Raw, \"releaseForm\");",
+    "        fn form(ptr: *anyopaque) anyerror!Form {",
+    "            if (comptime !has_form) return error.MultipartUnavailable;",
+    "            const raw = cast(ptr);",
+    "            const parsed = try raw.form();",
+    "            const fields = try raw.allocator.alloc(FormField, parsed.fields.len);",
+    "            for (parsed.fields, fields) |from, *to| to.* = .{ .name = from.name, .value = from.value };",
+    "            const files = try raw.allocator.alloc(FormFile, parsed.files.len);",
+    "            for (parsed.files, files) |from, *to| to.* = .{ .field = from.field, .filename = from.filename, .content_type = from.content_type, .size = from.size, .path = from.path };",
+    "            return .{ .raw = ptr, .vtable = &value, .fields = fields, .files = files };",
+    "        }",
+    "        fn formSave(ptr: *anyopaque, index: usize, dest: []const u8) anyerror!void { if (comptime !has_form) return error.MultipartUnavailable; return (try cast(ptr).form()).save(index, dest); }",
+    "        pub const value = VTable{ .method = method, .path = path, .param = param, .message = message, .metadata = metadata, .peer = peer, .query = query, .header = header, .request_id = requestId, .body = body, .text = text, .text_with_headers = textWithHeaders, .bytes = bytes, .bytes_with_headers = bytesWithHeaders, .json = json, .json_with_headers = jsonWithHeaders, .empty = empty, .empty_with_headers = emptyWithHeaders, .redirect = redirect, .set_cookie = setCookie, .ws_event = wsEvent, .ws_id = wsId, .ws_send = wsSend, .ws_close = wsClose, .ws_subscribe = wsSubscribe, .ws_unsubscribe = wsUnsubscribe, .ws_get = wsGet, .ws_set = wsSet, .publish = publish, .stream_begin = streamBegin, .stream_write = streamWrite, .stream_end = streamEnd, .send_file = sendFile, .sse_begin = sseBegin, .sse_send = sseSend, .sse_comment = sseComment, .sse_subscribe = sseSubscribe, .sse_unsubscribe = sseUnsubscribe, .sse_next = sseNext, .sse_closed = sseClosed, .form = form, .form_save = formSave };",
     "    };",
     "}",
     "",
@@ -320,6 +353,10 @@ function handler_sync.emit_ctx_zig(graph, output)
     lines[#lines + 1] = "        /// Streams a file with bounded memory; error.FileNotFound leaves the response to the handler."
     lines[#lines + 1] = "        pub fn sendFile(self: " .. id .. ", file_path: []const u8, options: SendFileOptions) !void { return self.vtable.send_file(self.raw, file_path, options); }"
     lines[#lines + 1] = "        pub fn sse(self: " .. id .. ", options: SseOptions) !Sse { try self.vtable.sse_begin(self.raw, options); return .{ .raw = self.raw, .vtable = self.vtable }; }"
+    if route.multipart then
+      lines[#lines + 1] = "        /// The multipart form, parsed on first call. error.MultipartRejected: the 413/400/415 response is already sent; return."
+      lines[#lines + 1] = "        pub fn form(self: " .. id .. ") !Form { return self.vtable.form(self.raw); }"
+    end
     if route.websocket then
       lines[#lines + 1] = "        pub const is_websocket = true;"
       lines[#lines + 1] = "        pub fn ws(self: " .. id .. ") WebSocket { return .{ .raw = self.raw, .vtable = self.vtable }; }"

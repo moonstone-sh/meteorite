@@ -52,7 +52,15 @@ pub const VTable = struct {
     sse_unsubscribe: *const fn (ctx: *anyopaque, topic: []const u8) anyerror!void,
     sse_next: *const fn (ctx: *anyopaque, timeout_ms: ?u32) anyerror!?SseMessage,
     sse_closed: *const fn (ctx: *anyopaque) bool,
+    form: *const fn (ctx: *anyopaque) anyerror!FormView,
+    form_save: *const fn (ctx: *anyopaque, index: usize, dest: []const u8) anyerror!void,
 };
+
+/// A parsed multipart form as Lua sees it (docs/multipart.md); valid for
+/// the request.
+pub const FormField = struct { name: []const u8, value: []const u8 };
+pub const FormFile = struct { field: []const u8, filename: []const u8, content_type: []const u8, size: u64, path: []const u8 };
+pub const FormView = struct { fields: []const FormField, files: []const FormFile };
 
 /// A message published to a topic an SSE stream subscribed to; valid until
 /// the next `sse_next` call.
@@ -102,6 +110,22 @@ fn streamVTableEntries(comptime Ctx: type) type {
         fn sseClosed(ptr: *anyopaque) bool {
             if (comptime !has_sse) return true;
             return cast(ptr).sseClosed();
+        }
+        const has_form = @hasDecl(Ctx, "releaseForm");
+        fn form(ptr: *anyopaque) anyerror!FormView {
+            if (comptime !has_form) return error.MultipartUnavailable;
+            const self = cast(ptr);
+            const parsed = try self.form();
+            const fields = try self.allocator.alloc(FormField, parsed.fields.len);
+            for (parsed.fields, fields) |from, *to| to.* = .{ .name = from.name, .value = from.value };
+            const files = try self.allocator.alloc(FormFile, parsed.files.len);
+            for (parsed.files, files) |from, *to| to.* = .{ .field = from.field, .filename = from.filename, .content_type = from.content_type, .size = from.size, .path = from.path };
+            return .{ .fields = fields, .files = files };
+        }
+        fn formSave(ptr: *anyopaque, index: usize, dest: []const u8) anyerror!void {
+            if (comptime !has_form) return error.MultipartUnavailable;
+            const parsed = try cast(ptr).form();
+            return parsed.save(index, dest);
         }
     };
 }
@@ -353,6 +377,8 @@ pub fn makeVTable(comptime Ctx: type) VTable {
         .sse_unsubscribe = streamVTableEntries(Ctx).sseUnsubscribe,
         .sse_next = streamVTableEntries(Ctx).sseNext,
         .sse_closed = streamVTableEntries(Ctx).sseClosed,
+        .form = streamVTableEntries(Ctx).form,
+        .form_save = streamVTableEntries(Ctx).formSave,
     };
 }
 

@@ -79,6 +79,8 @@ pub const Request = struct {
     close_after_response: bool = true,
     body_cache: ?[]const u8 = null,
     body_read: bool = false,
+    /// Set by bodyStream.
+    body_stream: Io.Reader.Limited = undefined,
     method_value: Method = .OTHER,
     target_value: []const u8 = "",
     path_value: []const u8 = "",
@@ -276,6 +278,45 @@ pub fn readBody(req: *Request, allocator: std.mem.Allocator, max_bytes: usize) !
     req.body_cache = body;
     req.body_read = true;
     return body;
+}
+
+/// Declared body length; null for chunked bodies (not supported).
+pub fn bodyLength(req: *Request) ?u64 {
+    if (req.has_chunked_encoding) return null;
+    return req.content_length;
+}
+
+/// The request body as a stream that ends with the body (multipart uploads,
+/// docs/multipart.md). Answers `Expect: 100-continue` first. Call once, then
+/// `bodyStreamDone` with whether the stream was read to its end.
+pub fn bodyStream(req: *Request, buffer: []u8) !*Io.Reader {
+    if (header(req, "expect")) |expect| {
+        if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) return error.ExpectationFailed;
+        try req.writer.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+        try req.writer.interface.flush();
+    }
+    req.body_read = true; // the stream owns the body now; no drain afterwards
+    req.body_stream = req.reader.interface.limited(.limited64(req.content_length), buffer);
+    return &req.body_stream.interface;
+}
+
+/// The body will not be read (e.g. a guard answered before an upload sent
+/// with `Expect: 100-continue`, whose client holds the body back): close
+/// instead of draining it.
+pub fn abandonBody(req: *Request) void {
+    req.body_read = true;
+    req.keep_alive = false;
+    req.close_after_response = true;
+}
+
+/// A body stream that stopped early leaves bytes on the socket: close.
+pub fn bodyStreamDone(req: *Request, complete: bool) void {
+    if (complete) {
+        proto.add(&counters.bytes_read, req.content_length);
+    } else {
+        req.keep_alive = false;
+        req.close_after_response = true;
+    }
 }
 
 /// Drain any unread body so the connection can be reused for the next request.

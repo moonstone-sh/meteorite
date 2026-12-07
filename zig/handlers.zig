@@ -450,3 +450,25 @@ pub fn stream_zig_sse(ctx: anytype) !void {
         };
     }
 }
+
+/// Typed Zig handler reading a multipart form; saves the first file when the
+/// `keep` field is "yes".
+pub fn upload_zig_form(ctx: anytype) !void {
+    const form = ctx.form() catch |err| switch (err) {
+        error.MultipartRejected => return, // 413/400/415 already sent
+        else => return err,
+    };
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.print("zig fields={d} files={d}", .{ form.fields.len, form.files.len });
+    if (form.field("title")) |title| try w.print(" title={s}", .{title});
+    for (form.files) |upload| try w.print(" file={s}:{d}", .{ upload.filename, upload.size });
+    if (form.files.len > 0) {
+        if (form.field("keep")) |keep| if (std.mem.eql(u8, keep, "yes")) {
+            var path_buf: [256]u8 = undefined;
+            const dest = try std.fmt.bufPrint(&path_buf, ".meteorite/upload-fixture/saved/zig-{s}", .{form.files[0].filename});
+            try form.save(0, dest);
+        };
+    }
+    try ctx.text(200, w.buffered());
+}

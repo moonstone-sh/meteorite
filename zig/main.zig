@@ -110,5 +110,8 @@ pub fn main(init: std.process.Init) !void {
     const listen_zon = listen_config.listen_zon;
     const parsed = try std.zon.parse.fromSliceAlloc(ListenConfig, init.gpa, listen_zon, null, .{});
     defer std.zon.parse.free(init.gpa, parsed);
+    if (init.environ_map.get("TMPDIR") orelse init.environ_map.get("TEMP")) |dir| {
+        if (dir.len > 0) App.setUploadTempDir(dir);
+    }
     try App.serve(init.io, try applyListenEnv(parsed, init.environ_map));
 }

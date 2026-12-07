@@ -1253,6 +1253,86 @@ pub fn l_send_file(L: ?*c.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+/// ctx:form() -> form | nil, "rejected"
+/// form.fields: name -> first value; form.field_list: { {name, value}... };
+/// form.files: { {field, filename, content_type, size, path, index}... };
+/// form:save(file, dest) -> true | nil, message. A rejected body already got
+/// its 413/400/415 response: the handler should return.
+pub fn l_form(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "form") orelse return c.lua_error(L);
+    const view = cur.vt.form(cur.ctx) catch |err| switch (err) {
+        error.MultipartRejected => {
+            lua_vtable.markResponded();
+            c.lua_pushnil(L);
+            _ = c.lua_pushstring(L, "rejected");
+            return 2;
+        },
+        error.MultipartNotDeclared => return luaError(L, "form: this route does not declare `multipart = {{...}}`", .{}),
+        else => return luaError(L, "form failed: {s}", .{@errorName(err)}),
+    };
+    c.lua_newtable(L); // form
+    c.lua_newtable(L); // fields
+    var i: usize = view.fields.len;
+    while (i > 0) { // reversed so the first value wins
+        i -= 1;
+        const f = view.fields[i];
+        _ = c.lua_pushlstring(L, @ptrCast(f.name.ptr), f.name.len);
+        _ = c.lua_pushlstring(L, @ptrCast(f.value.ptr), f.value.len);
+        c.lua_settable(L, -3);
+    }
+    c.lua_setfield(L, -2, "fields");
+    c.lua_newtable(L); // field_list
+    for (view.fields, 1..) |f, n| {
+        c.lua_newtable(L);
+        _ = c.lua_pushlstring(L, @ptrCast(f.name.ptr), f.name.len);
+        c.lua_setfield(L, -2, "name");
+        _ = c.lua_pushlstring(L, @ptrCast(f.value.ptr), f.value.len);
+        c.lua_setfield(L, -2, "value");
+        c.lua_rawseti(L, -2, @intCast(n));
+    }
+    c.lua_setfield(L, -2, "field_list");
+    c.lua_newtable(L); // files
+    for (view.files, 1..) |f, n| {
+        c.lua_newtable(L);
+        _ = c.lua_pushlstring(L, @ptrCast(f.field.ptr), f.field.len);
+        c.lua_setfield(L, -2, "field");
+        _ = c.lua_pushlstring(L, @ptrCast(f.filename.ptr), f.filename.len);
+        c.lua_setfield(L, -2, "filename");
+        _ = c.lua_pushlstring(L, @ptrCast(f.content_type.ptr), f.content_type.len);
+        c.lua_setfield(L, -2, "content_type");
+        _ = c.lua_pushlstring(L, @ptrCast(f.path.ptr), f.path.len);
+        c.lua_setfield(L, -2, "path");
+        c.lua_pushinteger(L, @intCast(f.size));
+        c.lua_setfield(L, -2, "size");
+        c.lua_pushinteger(L, @intCast(n));
+        c.lua_setfield(L, -2, "index");
+        c.lua_rawseti(L, -2, @intCast(n));
+    }
+    c.lua_setfield(L, -2, "files");
+    pushMethod(L, "save", l_form_save);
+    return 1;
+}
+
+/// form:save(file | index, dest) -> true | nil, message
+pub fn l_form_save(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "form:save") orelse return c.lua_error(L);
+    var index: c.lua_Integer = 0;
+    if (c.lua_istable(L, 2)) {
+        _ = c.lua_getfield(L, 2, "index");
+        index = c.lua_tointegerx(L, -1, null);
+        c.lua_pop(L, 1);
+    } else index = c.lua_tointegerx(L, 2, null);
+    if (index < 1) return luaError(L, "form:save: expected a file from form.files", .{});
+    const dest = luaString(L, 3) orelse return luaError(L, "form:save: expected a destination path", .{});
+    cur.vt.form_save(cur.ctx, @intCast(index - 1), dest) catch |err| {
+        c.lua_pushnil(L);
+        _ = c.lua_pushstring(L, @errorName(err));
+        return 2;
+    };
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
 /// ctx:sse([{ keepalive_ms, retry_ms }]) -> event stream
 pub fn l_sse(L: ?*c.lua_State) callconv(.c) c_int {
     const cur = currentWs(L, "sse") orelse return c.lua_error(L);

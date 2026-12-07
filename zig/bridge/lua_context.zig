@@ -39,6 +39,7 @@ const l_ws_set = lua_bindings.l_ws_set;
 const l_publish = lua_bindings.l_publish;
 const l_stream = lua_bindings.l_stream;
 const l_send_file = lua_bindings.l_send_file;
+const l_form = lua_bindings.l_form;
 const l_sse = lua_bindings.l_sse;
 const l_zig = lua_bindings.l_zig;
 const l_get = lua_bindings.l_get;
@@ -154,6 +155,7 @@ fn pushCoreContextMethods(L: *c.lua_State) void {
     pushMethod(L, "publish", l_publish);
     pushMethod(L, "stream", l_stream);
     pushMethod(L, "send_file", l_send_file);
+    pushMethod(L, "form", l_form);
     pushMethod(L, "sse", l_sse);
 }
 
