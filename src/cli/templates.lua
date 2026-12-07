@@ -441,18 +441,15 @@ function handler_sync.moonstone_manifest(name, build_mode)
     "version = \"5.4\"",
     "abi = \"5.4\"",
     "",
-    "[[dependencies]]",
-    "name = \"moonstone/meteorite\"",
-    "constraint = \"" .. require("cli.version").constraint() .. "\"",
-    "role = \"dev\"",
-    "",
-    "[[dependencies]]",
-    "name = \"moonstone/ballad\"",
-    "constraint = \"^0.4.3\"",
-    "role = \"tool\"",
-    "",
-    "[scripts]",
   }
+  for _, dependency in ipairs(require("cli.dependencies").host) do
+    lines[#lines + 1] = "[[dependencies]]"
+    lines[#lines + 1] = "name = \"" .. dependency.name .. "\""
+    lines[#lines + 1] = "constraint = \"" .. dependency.constraint .. "\""
+    lines[#lines + 1] = "role = \"" .. dependency.role .. "\""
+    lines[#lines + 1] = ""
+  end
+  lines[#lines + 1] = "[scripts]"
   for _, script in ipairs(handler_sync.moonstone_scripts(build_mode)) do
     lines[#lines + 1] = script.key .. " = \"" .. script.command .. "\""
   end

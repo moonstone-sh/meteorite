@@ -7,7 +7,10 @@ keeps published claims tied to reproducible artifacts.
 
 1. Update the version in `src/cli/version.lua` (the CLI, `meteorite init` and
    the generated app manifest read it from there) and the `[package]` version
-   in `moonstone.toml` to match (`tests/version.lua` fails otherwise); add a
+   in `moonstone.toml` to match (`tests/version.lua` fails otherwise). When
+   meteorite's own `moonstone/ballad` constraint changes, change
+   `src/cli/dependencies.lua` too (the constraint `meteorite init` and the app
+   manifest template give hosts; `tests/version.lua` checks they agree). Add a
    release-note document under `docs/release-notes/`.
 2. Run `bash tests/release-gate.sh` from a clean checkout with the required
    Moonstone/Ballad/Zig toolchain.
