@@ -23,7 +23,7 @@ zig build \
   -Dgraph-output="$GRAPH" \
   -Dmode=release-hybrid \
   -Dhybrid-profile=optimized \
-  -Dfast-http-strategy=pool \
+  -Dfast-http-strategy="${METEORITE_TEST_STRATEGY:-pool}" \
   -Dfast-http-workers=1 \
   -- "$BIN" >/tmp/meteorite-web-standards-build.log
 

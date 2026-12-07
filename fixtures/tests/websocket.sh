@@ -36,6 +36,7 @@ run_variant() {
 
 run_variant threaded
 run_variant pool -Dfast-http-strategy=pool -Dfast-http-workers=8
+run_variant event_loop -Dfast-http-strategy=event_loop -Dfast-http-workers=8
 # Sequential backends refuse WebSocket routes at build time.
 if zig build -Dgraph-input=fixtures/apps/websocket-service/src/main.lua -Dgraph-output=.meteorite/graph/websocket-std \
   -Dmode=hybrid "${target_args[@]}" -Dbackend=std_http -- "$OUT/server-std" >"$OUT/build-std.log" 2>&1; then

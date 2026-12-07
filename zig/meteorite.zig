@@ -45,6 +45,9 @@ pub fn compile(comptime spec: anytype) type {
         const stream_response = @import("server/stream_response.zig");
         const sse_events = @import("server/sse.zig");
         const multipart_form = @import("server/multipart.zig");
+        const event_poller = @import("server/event_poller.zig");
+        /// The event-loop strategy (docs/event-loop.md).
+        const event_loop = @hasDecl(backend, "event_loop_connections") and backend.event_loop_connections;
         const server_static = @import("server/static_files.zig");
         const server_limits = @import("server/request_limits.zig");
         const lua_unavailable = @import("server/lua_runtime_unavailable.zig");
@@ -125,6 +128,11 @@ pub fn compile(comptime spec: anytype) type {
                     continue;
                 };
                 accept_failures = 0;
+                if (comptime event_loop) {
+                    try EventLoop.start(io);
+                    EventLoop.adopt(io, &request);
+                    continue;
+                }
                 if (comptime backend.pooled_connections) {
                     try Pool.start(io);
                     if (!Pool.enqueue(io, request)) {
@@ -273,21 +281,327 @@ pub fn compile(comptime spec: anytype) type {
             }
         };
 
+        /// The event-loop strategy (docs/event-loop.md): loop threads wait for
+        /// sockets to become readable and queue them for a fixed pool of
+        /// workers. Idle keep-alive connections and WebSocket sessions hold no
+        /// thread while they wait.
+        const EventLoop = struct {
+            pub const ws_read_buffer_bytes = 4 * 1024;
+            const max_loops = 16;
+
+            /// Per-worker arena for WebSocket events (reset by every event; a
+            /// session's open event runs inside a request, so it is separate).
+            threadlocal var worker_arena: ?[]u8 = null;
+
+            fn workerArena() ![]u8 {
+                if (worker_arena) |buffer| return buffer;
+                const buffer = try std.heap.page_allocator.alloc(u8, graph.max_request_arena_bytes);
+                worker_arena = buffer;
+                return buffer;
+            }
+
+            /// Set by serveWebSocket when the event loop takes over a session.
+            threadlocal var handoff: ?Handoff = null;
+
+            const Handoff = struct {
+                ptr: *anyopaque,
+                /// Handles what has arrived; `.closed` when the session ended.
+                step: *const fn (ptr: *anyopaque) ws_session.Session.Step,
+                /// Ends the session and releases the connection.
+                end: *const fn (ptr: *anyopaque) void,
+                /// True when received bytes wait to be handled.
+                buffered: *const fn (ptr: *anyopaque) bool,
+            };
+
+            /// A connection known to the loop: parked HTTP keep-alive state, or a
+            /// WebSocket session.
+            const Conn = struct {
+                parked: backend.Parked,
+                loop: u8,
+                ws: ?Handoff = null,
+
+                fn socket(self: *const Conn) i32 {
+                    return self.parked.stream.socket.handle;
+                }
+            };
+
+            const Job = union(enum) {
+                conn: *Conn,
+                flush: struct { ptr: *anyopaque, run: *const fn (ptr: *anyopaque) void },
+            };
+
+            var started = std.atomic.Value(bool).init(false);
+            var pollers: [max_loops]event_poller.Poller = undefined;
+            var loop_count: usize = 1;
+            var next_loop = std.atomic.Value(usize).init(0);
+
+            var queue_mutex: Io.Mutex = .init;
+            var queue_ready: Io.Condition = .init;
+            var jobs: std.ArrayList(Job) = .empty;
+            var jobs_head: usize = 0;
+
+            fn workerCount() usize {
+                if (backend.configured_workers > 0) return @intCast(backend.configured_workers);
+                return std.Thread.getCpuCount() catch 1;
+            }
+
+            fn start(io: Io) !void {
+                if (started.load(.acquire)) return;
+                if (started.swap(true, .acq_rel)) return;
+                const cpus = std.Thread.getCpuCount() catch 1;
+                loop_count = @min(max_loops, 1 + cpus / 16);
+                for (0..loop_count) |i| {
+                    pollers[i] = try event_poller.Poller.init();
+                    const thread = try std.Thread.spawn(.{}, loopThread, .{ io, i });
+                    backend.threadSpawned();
+                    thread.detach();
+                }
+                for (0..workerCount()) |_| {
+                    const thread = try std.Thread.spawn(.{}, worker, .{io});
+                    backend.threadSpawned();
+                    thread.detach();
+                }
+            }
+
+            /// Takes a freshly accepted connection: it waits in a loop until the
+            /// client sends something.
+            fn adopt(io: Io, request: *backend.Request) void {
+                const conn = std.heap.smp_allocator.create(Conn) catch {
+                    backend.droppedConnection();
+                    request.close(io);
+                    return;
+                };
+                conn.* = .{ .parked = backend.park(request), .loop = @intCast(next_loop.fetchAdd(1, .monotonic) % loop_count) };
+                backend.connectionStarted();
+                park(io, conn, true);
+            }
+
+            fn park(io: Io, conn: *Conn, first: bool) void {
+                pollers[conn.loop].arm(conn.socket(), conn, first) catch {
+                    backend.connectionError();
+                    drop(io, conn);
+                };
+            }
+
+            /// Closes an HTTP connection and forgets it.
+            fn drop(io: Io, conn: *Conn) void {
+                pollers[conn.loop].remove(conn.socket());
+                conn.parked.stream.close(io);
+                backend.connectionEnded();
+                std.heap.smp_allocator.destroy(conn);
+            }
+
+            fn push(io: Io, job: Job) void {
+                queue_mutex.lockUncancelable(io);
+                defer queue_mutex.unlock(io);
+                jobs.append(std.heap.smp_allocator, job) catch {
+                    // Out of memory: run it on this thread rather than lose it.
+                    queue_mutex.unlock(io);
+                    defer queue_mutex.lockUncancelable(io);
+                    runJob(io, job, null);
+                    return;
+                };
+                queue_ready.signal(io);
+            }
+
+            fn pop(io: Io) Job {
+                queue_mutex.lockUncancelable(io);
+                defer queue_mutex.unlock(io);
+                while (jobs_head == jobs.items.len) queue_ready.waitUncancelable(io, &queue_mutex);
+                const job = jobs.items[jobs_head];
+                jobs_head += 1;
+                if (jobs_head == jobs.items.len) {
+                    jobs.clearRetainingCapacity();
+                    jobs_head = 0;
+                } else if (jobs_head > 1024 and jobs_head * 2 > jobs.items.len) {
+                    const rest = jobs.items.len - jobs_head;
+                    std.mem.copyForwards(Job, jobs.items[0..rest], jobs.items[jobs_head..]);
+                    jobs.shrinkRetainingCapacity(rest);
+                    jobs_head = 0;
+                }
+                backend.setQueueDepth(@intCast(jobs.items.len - jobs_head));
+                return job;
+            }
+
+            fn loopThread(io: Io, index: usize) void {
+                var ready: [event_poller.Poller.max_batch]*anyopaque = undefined;
+                while (true) {
+                    const n = pollers[index].wait(&ready, -1);
+                    for (ready[0..n]) |ptr| push(io, .{ .conn = @ptrCast(@alignCast(ptr)) });
+                }
+            }
+
+            fn worker(io: Io) void {
+                // The request buffers belong to the worker while it serves a
+                // connection; a WebSocket session takes them over.
+                var request: ?*backend.Request = null;
+                while (true) runJob(io, pop(io), &request);
+            }
+
+            fn runJob(io: Io, job: Job, request_slot: ?*?*backend.Request) void {
+                switch (job) {
+                    .flush => |f| f.run(f.ptr),
+                    .conn => |conn| {
+                        var local: ?*backend.Request = null;
+                        serveReady(io, conn, request_slot orelse &local);
+                        if (request_slot == null) if (local) |req| std.heap.smp_allocator.destroy(req);
+                    },
+                }
+            }
+
+            /// A parked connection became readable.
+            fn serveReady(io: Io, conn: *Conn, request_slot: *?*backend.Request) void {
+                if (conn.ws) |session| {
+                    switch (session.step(session.ptr)) {
+                        .idle => park(io, conn, false),
+                        .closed => {
+                            pollers[conn.loop].remove(conn.socket());
+                            session.end(session.ptr);
+                            backend.connectionEnded();
+                            std.heap.smp_allocator.destroy(conn);
+                        },
+                    }
+                    return;
+                }
+                const request = request_slot.* orelse (std.heap.smp_allocator.create(backend.Request) catch {
+                    backend.connectionError();
+                    return drop(io, conn);
+                });
+                request_slot.* = request;
+                backend.unpark(request, &conn.parked, io);
+                while (true) {
+                    const served = serveOne(io, request) catch |err| blk: {
+                        std.debug.print("connection failed: {s}\n", .{@errorName(err)});
+                        backend.connectionError();
+                        break :blk Served.close;
+                    };
+                    if (handoff) |session| {
+                        // The request now belongs to the session; this worker
+                        // gets fresh buffers for its next connection.
+                        handoff = null;
+                        request_slot.* = null;
+                        conn.ws = session;
+                        // Frames the client sent along with the handshake are
+                        // handled now; otherwise wait for the socket.
+                        if (!session.buffered(session.ptr)) return park(io, conn, false);
+                        switch (session.step(session.ptr)) {
+                            .idle => park(io, conn, false),
+                            .closed => {
+                                pollers[conn.loop].remove(conn.socket());
+                                session.end(session.ptr);
+                                backend.connectionEnded();
+                                std.heap.smp_allocator.destroy(conn);
+                            },
+                        }
+                        return;
+                    }
+                    if (served == .close) {
+                        pollers[conn.loop].remove(conn.socket());
+                        request.close(io);
+                        backend.connectionEnded();
+                        std.heap.smp_allocator.destroy(conn);
+                        return;
+                    }
+                    // Pipelined requests are served now; otherwise wait parked.
+                    if (backend.hasBuffered(request)) continue;
+                    conn.parked = backend.park(request);
+                    park(io, conn, false);
+                    return;
+                }
+            }
+
+            /// A WebSocket session owned by the event loop. Freed when the
+            /// session has ended and no flush job still refers to it.
+            fn WsConn(comptime Driver: type, comptime Slots: type) type {
+                return struct {
+                    const Owned = @This();
+                    io: Io,
+                    request: *backend.Request,
+                    read_buffer: []u8,
+                    driver: Driver,
+                    session: ws_session.Session,
+                    refs: std.atomic.Value(u32) = .init(1),
+
+                    fn handoff(self: *Owned) Handoff {
+                        return .{ .ptr = self, .step = step, .end = end, .buffered = buffered };
+                    }
+
+                    fn buffered(ptr: *anyopaque) bool {
+                        const self: *Owned = @ptrCast(@alignCast(ptr));
+                        return self.session.hasBuffered();
+                    }
+
+                    fn step(ptr: *anyopaque) ws_session.Session.Step {
+                        const self: *Owned = @ptrCast(@alignCast(ptr));
+                        return self.session.step(true);
+                    }
+
+                    fn end(ptr: *anyopaque) void {
+                        const self: *Owned = @ptrCast(@alignCast(ptr));
+                        self.session.end();
+                        Slots.release();
+                        self.release();
+                    }
+
+                    /// Session.Scheduler: a worker writes the queued messages.
+                    fn schedule(ptr: *anyopaque) void {
+                        const self: *Owned = @ptrCast(@alignCast(ptr));
+                        _ = self.refs.fetchAdd(1, .acq_rel);
+                        push(self.io, .{ .flush = .{ .ptr = self, .run = flush } });
+                    }
+
+                    fn flush(ptr: *anyopaque) void {
+                        const self: *Owned = @ptrCast(@alignCast(ptr));
+                        self.session.flushOutbox();
+                        self.release();
+                    }
+
+                    fn release(self: *Owned) void {
+                        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+                        std.heap.smp_allocator.free(self.read_buffer);
+                        self.request.close(self.io);
+                        std.heap.smp_allocator.destroy(self.request);
+                        std.heap.smp_allocator.destroy(self);
+                    }
+                };
+            }
+        };
+
         fn serveConnection(io: Io, request: *backend.Request) !void {
             backend.connectionStarted();
             defer backend.connectionEnded();
-            while (true) {
+            while (try serveOne(io, request) == .keep_alive) {}
+            request.close(io);
+        }
+
+        const Served = enum { keep_alive, close };
+
+        const reuse_request_arena = event_loop or backend.pooled_connections;
+        /// The request arena of a pool or event-loop worker (reset by every request).
+        threadlocal var request_arena: ?[]u8 = null;
+
+        fn workerRequestArena() ![]u8 {
+            if (request_arena) |buffer| return buffer;
+            const buffer = try std.heap.page_allocator.alloc(u8, graph.max_request_arena_bytes);
+            request_arena = buffer;
+            return buffer;
+        }
+
+        /// Reads and answers one request. The caller closes the connection on
+        /// `.close` (unless the event loop took it over as a WebSocket).
+        fn serveOne(io: Io, request: *backend.Request) !Served {
+            {
                 backend.receiveHead(request) catch |err| {
                     if (err != error.HttpConnectionClosing and err != error.ReadFailed and err != error.EndOfStream) {
                         std.debug.print("receive head failed: {s}\n", .{@errorName(err)});
                         respondReceiveHeadError(request, err);
                     }
-                    break;
+                    return .close;
                 };
                 if (!authorizePeer(request)) {
                     request.close_after_response = true;
                     if (@hasDecl(backend, "unauthorizedPeer")) backend.unauthorizedPeer(request);
-                    break;
+                    return .close;
                 }
                 // Route arenas are bounded by the generated graph, but they
                 // are not necessarily small: local component workbenches may
@@ -298,8 +612,11 @@ pub fn compile(comptime spec: anytype) type {
                 // lifetime instead; `FixedBufferAllocator` still enforces the
                 // route limit exactly and the buffer is released on every
                 // loop iteration.
-                const arena_buffer = try std.heap.page_allocator.alloc(u8, graph.max_request_arena_bytes);
-                defer std.heap.page_allocator.free(arena_buffer);
+                // Strategies with a fixed set of workers (pool, event_loop) keep
+                // one request arena per worker; with a thread per connection it
+                // is mapped per request so idle connections hold no arena.
+                const arena_buffer = if (comptime reuse_request_arena) try workerRequestArena() else try std.heap.page_allocator.alloc(u8, graph.max_request_arena_bytes);
+                defer if (comptime !reuse_request_arena) std.heap.page_allocator.free(arena_buffer);
                 var arena_state = std.heap.FixedBufferAllocator.init(arena_buffer);
                 const arena = arena_state.allocator();
                 if (!@hasField(@TypeOf(request.*), "frame_buffer")) request.body_cache = null;
@@ -338,9 +655,8 @@ pub fn compile(comptime spec: anytype) type {
                 // If the handler didn't call body(), unread bytes would corrupt the next request.
                 if (@hasDecl(backend, "drainBody")) backend.drainBody(request);
                 backend.requestCompleted();
-                if (request.close_after_response) break;
+                return if (request.close_after_response) .close else .keep_alive;
             }
-            request.close(io);
         }
 
         fn respondReceiveHeadError(request: *backend.Request, err: anyerror) void {
@@ -498,7 +814,7 @@ pub fn compile(comptime spec: anytype) type {
         /// Claims a pool worker for a long-lived connection; false when only the
         /// HTTP reserve is left. Always true for thread-per-connection.
         fn acquireLongLived() bool {
-            if (comptime !backend.pooled_connections) return true;
+            if (comptime !backend.pooled_connections and !event_loop) return true;
             const configured: u32 = if (@hasDecl(backend, "configured_workers")) backend.configured_workers else 0;
             const workers: u32 = if (configured > 0) configured else @intCast(std.Thread.getCpuCount() catch 1);
             if (pooled_long_lived.fetchAdd(1, .acq_rel) + 1 >= workers) {
@@ -509,12 +825,12 @@ pub fn compile(comptime spec: anytype) type {
         }
 
         fn releaseLongLived() void {
-            if (comptime backend.pooled_connections) _ = pooled_long_lived.fetchSub(1, .acq_rel);
+            if (comptime backend.pooled_connections or event_loop) _ = pooled_long_lived.fetchSub(1, .acq_rel);
         }
 
         /// Backends that serve one connection at a time from the accept loop
         /// cannot hold a connection open without stopping everyone else.
-        const concurrent_backend = backend.threaded_connections or backend.pooled_connections;
+        const concurrent_backend = backend.threaded_connections or backend.pooled_connections or event_loop;
 
         fn respondUpgradeError(request: *backend.Request, err: websocket.UpgradeError) !void {
             request.close_after_response = true;
@@ -565,7 +881,7 @@ pub fn compile(comptime spec: anytype) type {
                 // that serve connections one at a time from the accept loop would
                 // stop serving everyone else.
                 if (!concurrent_backend)
-                    @compileError("WebSocket route " ++ route.raw_path ++ " needs a concurrent backend: -Dbackend=fast_http (threaded_probe or pool); this backend serves one connection at a time");
+                    @compileError("WebSocket route " ++ route.raw_path ++ " needs a concurrent backend: -Dbackend=fast_http (threaded_probe, pool or event_loop); this backend serves one connection at a time");
                 switch (route.handler) {
                     .inline_lua, .lua_file, .zig_symbol, .zig_file => {},
                     else => @compileError("WebSocket route " ++ route.raw_path ++ " needs a Lua or Zig handler"),
@@ -584,12 +900,17 @@ pub fn compile(comptime spec: anytype) type {
                 request.close_after_response = true;
                 return backend.respondText(request, 503, "too many websocket connections");
             }
-            defer Slots.release();
-            if (!acquireLongLived()) {
-                request.close_after_response = true;
-                return backend.respondText(request, 503, "websocket capacity of the worker pool reached");
+            // The event loop parks sessions between messages: the slot then
+            // belongs to the parked session, and no worker is held.
+            var slot_held = true;
+            defer if (slot_held) Slots.release();
+            if (comptime !event_loop) {
+                if (!acquireLongLived()) {
+                    request.close_after_response = true;
+                    return backend.respondText(request, 503, "websocket capacity of the worker pool reached");
+                }
             }
-            defer releaseLongLived();
+            defer if (comptime !event_loop) releaseLongLived();
 
             var head_buffer: [256]u8 = undefined;
             const head = try websocket.writeUpgradeResponse(&head_buffer, key);
@@ -598,8 +919,10 @@ pub fn compile(comptime spec: anytype) type {
             request.close_after_response = true;
 
             // One arena per event, reset each time; the request head stays where it is.
-            const arena_buffer = try std.heap.page_allocator.alloc(u8, route.request_arena_bytes);
-            defer std.heap.page_allocator.free(arena_buffer);
+            // One arena per event, reset each time. Event-loop sessions borrow
+            // their worker's arena instead of keeping one while they idle.
+            const arena_buffer: []u8 = if (comptime event_loop) &.{} else try std.heap.page_allocator.alloc(u8, route.request_arena_bytes);
+            defer if (comptime !event_loop) std.heap.page_allocator.free(arena_buffer);
 
             const Driver = struct {
                 io: Io,
@@ -609,7 +932,8 @@ pub fn compile(comptime spec: anytype) type {
 
                 fn call(ptr: *anyopaque, session: *ws_session.Session, event: ws_session.Event) anyerror!void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    var arena_state = std.heap.FixedBufferAllocator.init(self.arena_buffer);
+                    const event_arena = if (comptime event_loop) try EventLoop.workerArena() else self.arena_buffer;
+                    var arena_state = std.heap.FixedBufferAllocator.init(event_arena[0..@min(event_arena.len, route.request_arena_bytes)]);
                     var ctx = Context{
                         .allocator = arena_state.allocator(),
                         .io = self.io,
@@ -635,6 +959,37 @@ pub fn compile(comptime spec: anytype) type {
                     }
                 }
             };
+            const ws_spec: ws_session.Spec = .{
+                .max_message_bytes = route.websocket.max_message_bytes,
+                .max_frame_bytes = route.websocket.max_frame_bytes,
+                .ping_interval_ms = route.websocket.ping_interval_ms,
+                .idle_timeout_ms = route.websocket.idle_timeout_ms,
+                .send_timeout_ms = route.websocket.send_timeout_ms,
+                .max_connections = route.websocket.max_connections,
+            };
+            if (comptime event_loop) {
+                // Hand the session to the event loop: it owns the request, the
+                // arena and the route slot from here on.
+                const Parked = EventLoop.WsConn(Driver, Slots);
+                const conn = try std.heap.smp_allocator.create(Parked);
+                errdefer std.heap.smp_allocator.destroy(conn);
+                const read_buffer = try std.heap.smp_allocator.alloc(u8, EventLoop.ws_read_buffer_bytes);
+                conn.* = .{
+                    .io = io,
+                    .request = request,
+                    .read_buffer = read_buffer,
+                    .driver = .{ .io = io, .request = request, .captures = captures, .arena_buffer = arena_buffer },
+                    .session = ws_session.Session.init(io, request.stream, &request.writer.interface, ws_spec),
+                };
+                conn.session.scheduler = .{ .ptr = conn, .schedule = Parked.schedule };
+                conn.session.begin(request.reader.interface.buffered(), .{ .ptr = &conn.driver, .call = Driver.call }, read_buffer) catch |err| {
+                    std.heap.smp_allocator.free(read_buffer);
+                    return err;
+                };
+                slot_held = false;
+                EventLoop.handoff = conn.handoff();
+                return;
+            }
             var driver = Driver{ .io = io, .request = request, .captures = captures, .arena_buffer = arena_buffer };
             var session = ws_session.Session.init(io, request.stream, &request.writer.interface, .{
                 .max_message_bytes = route.websocket.max_message_bytes,

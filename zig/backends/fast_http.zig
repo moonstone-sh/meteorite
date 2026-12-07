@@ -4,12 +4,21 @@ const build_options = @import("build_options");
 const proto = @import("meteorite_protocol");
 const http_date = @import("../server/http_date.zig");
 const peer_addr = @import("peer_addr.zig");
+const event_poller = @import("../server/event_poller.zig");
 
 pub const name = "fast_http";
 pub const connection_strategy = "fast_http_" ++ build_options.fast_http_strategy;
-pub const bounded = std.mem.eql(u8, build_options.fast_http_strategy, "pool");
+const strategy_is_event_loop = std.mem.eql(u8, build_options.fast_http_strategy, "event_loop");
+/// `event_loop` (docs/event-loop.md) where the OS has epoll or kqueue; elsewhere it runs as `pool`.
+pub const event_loop_connections = strategy_is_event_loop and event_poller.supported;
+pub const pooled_connections = std.mem.eql(u8, build_options.fast_http_strategy, "pool") or (strategy_is_event_loop and !event_poller.supported);
+pub const bounded = pooled_connections or event_loop_connections;
 pub const threaded_connections = std.mem.eql(u8, build_options.fast_http_strategy, "threaded_probe");
-pub const pooled_connections = std.mem.eql(u8, build_options.fast_http_strategy, "pool");
+
+comptime {
+    if (!threaded_connections and !pooled_connections and !event_loop_connections)
+        @compileError("unknown -Dfast-http-strategy=" ++ build_options.fast_http_strategy ++ " (threaded_probe, pool or event_loop)");
+}
 pub const configured_workers: u16 = build_options.fast_http_workers;
 pub const queue_limit: usize = build_options.fast_http_queue;
 
@@ -129,6 +138,30 @@ pub fn accept(server: *Server, req: *Request) !void {
 pub fn remoteAddr(req: *Request) ?[]const u8 {
     if (req.remote_addr_len == 0) return null;
     return req.remote_addr_storage[0..req.remote_addr_len];
+}
+
+/// What a connection parked by the event loop keeps between requests: no
+/// buffers (it is parked only when nothing is buffered).
+pub const Parked = struct {
+    stream: Io.net.Stream,
+    remote_addr_storage: peer_addr.Storage = undefined,
+    remote_addr_len: u8 = 0,
+    request_count: u64 = 0,
+};
+
+pub fn park(req: *const Request) Parked {
+    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .request_count = req.request_count };
+}
+
+/// Sets `req` up to serve a parked connection.
+pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
+    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .request_count = parked.request_count };
+    rebind(req, io);
+}
+
+/// Bytes received and not handled yet (pipelined requests).
+pub fn hasBuffered(req: *Request) bool {
+    return req.reader.interface.bufferedLen() > 0;
 }
 
 pub fn rebind(req: *Request, io: Io) void {

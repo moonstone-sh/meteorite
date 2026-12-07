@@ -36,6 +36,20 @@ pub const Event = struct {
     close_reason: []const u8 = "",
 };
 
+/// Event-loop sessions (docs/event-loop.md) queue messages published to them
+/// and ask the loop to have a worker write them, so publishers never block
+/// on a slow peer.
+pub const Scheduler = struct {
+    ptr: *anyopaque,
+    /// Queues a job that calls `flushOutbox` on this session.
+    schedule: *const fn (ptr: *anyopaque) void,
+};
+
+/// Bounds of an event-loop session's queue of published messages; a peer that
+/// falls this far behind is disconnected (it reconnects and catches up).
+pub const outbox_max_messages = 256;
+pub const outbox_max_bytes = 4 << 20;
+
 /// Called for open, each message, and close. Errors close the connection with 1011.
 pub const Handler = struct {
     ptr: *anyopaque,
@@ -132,6 +146,27 @@ pub const Session = struct {
     /// event, so this is where state lives between messages). Owned strings.
     state: std.StringHashMapUnmanaged([]u8) = .empty,
     state_bytes: usize = 0,
+
+    /// Read side, set up by `begin` (the session must not move afterwards).
+    handler: Handler = undefined,
+    raw: Io.net.Stream.Reader = undefined,
+    prefixed: Prefixed = undefined,
+    assembler: ws.Assembler = undefined,
+    payload: std.ArrayList(u8) = .empty,
+    close_event: Event = .{ .kind = .close, .close_code = 1006 },
+    /// After the server sends a close (protocol error, handler failure), keep
+    /// reading and discarding until the peer's close arrives: closing a socket
+    /// with unread data makes the kernel reset it, and the peer would never
+    /// see the close frame. The supervisor ends this after a grace period.
+    draining: bool = false,
+
+    /// Event-loop sessions only: published messages waiting for a worker.
+    scheduler: ?Scheduler = null,
+    outbox_mutex: Io.Mutex = .init,
+    outbox: std.ArrayList([]u8) = .empty,
+    outbox_bytes: usize = 0,
+    outbox_closed: bool = false,
+    flush_scheduled: bool = false,
 
     pub const max_state_entries = 64;
     pub const max_state_bytes = 64 * 1024;
@@ -233,7 +268,86 @@ pub const Session = struct {
     fn sinkSend(ptr: *anyopaque, topic: []const u8, kind: ws.MessageKind, data: []const u8) anyerror!void {
         _ = topic;
         const self: *Session = @ptrCast(@alignCast(ptr));
+        if (self.scheduler != null) return self.enqueue(kind, data);
         return self.send(kind, data);
+    }
+
+    /// Queues a published message (event-loop sessions); a worker writes it.
+    fn enqueue(self: *Session, kind: ws.MessageKind, data: []const u8) !void {
+        if (data.len > self.spec.max_message_bytes) return error.MessageTooBig;
+        if (self.shut.load(.acquire)) return error.ConnectionClosed;
+        var header: [10]u8 = undefined;
+        const head = ws.writeHeader(&header, if (kind == .text) .text else .binary, true, data.len);
+        const frame = try std.heap.smp_allocator.alloc(u8, head.len + data.len);
+        @memcpy(frame[0..head.len], head);
+        @memcpy(frame[head.len..], data);
+        var schedule = false;
+        {
+            self.outbox_mutex.lockUncancelable(self.io);
+            defer self.outbox_mutex.unlock(self.io);
+            if (self.outbox_closed) {
+                std.heap.smp_allocator.free(frame);
+                return error.ConnectionClosed;
+            }
+            if (self.outbox.items.len >= outbox_max_messages or self.outbox_bytes + frame.len > outbox_max_bytes) {
+                std.heap.smp_allocator.free(frame);
+                self.shutdown(); // too far behind: drop the peer
+                return error.SubscriberLagging;
+            }
+            self.outbox.append(std.heap.smp_allocator, frame) catch |err| {
+                std.heap.smp_allocator.free(frame);
+                return err;
+            };
+            self.outbox_bytes += frame.len;
+            if (!self.flush_scheduled) {
+                self.flush_scheduled = true;
+                schedule = true;
+            }
+        }
+        if (schedule) self.scheduler.?.schedule(self.scheduler.?.ptr);
+    }
+
+    /// Writes queued messages (a worker, after `Scheduler.schedule`).
+    pub fn flushOutbox(self: *Session) void {
+        while (true) {
+            var frames: std.ArrayList([]u8) = .empty;
+            {
+                self.outbox_mutex.lockUncancelable(self.io);
+                defer self.outbox_mutex.unlock(self.io);
+                if (self.outbox.items.len == 0) {
+                    self.flush_scheduled = false;
+                    return;
+                }
+                frames = self.outbox;
+                self.outbox = .empty;
+                self.outbox_bytes = 0;
+            }
+            defer {
+                for (frames.items) |frame| std.heap.smp_allocator.free(frame);
+                frames.deinit(std.heap.smp_allocator);
+            }
+            for (frames.items) |frame| self.writeRawFrame(frame) catch break;
+        }
+    }
+
+    fn writeRawFrame(self: *Session, frame: []const u8) !void {
+        self.send_mutex.lockUncancelable(self.io);
+        defer self.send_mutex.unlock(self.io);
+        if (self.shut.load(.acquire) or self.close_sent) return error.ConnectionClosed;
+        self.sending_since_ms.store(nowMs(self.io), .release);
+        defer self.sending_since_ms.store(0, .release);
+        self.writer.writeAll(frame) catch return self.failSend();
+        self.writer.flush() catch return self.failSend();
+    }
+
+    fn closeOutbox(self: *Session) void {
+        self.outbox_mutex.lockUncancelable(self.io);
+        defer self.outbox_mutex.unlock(self.io);
+        self.outbox_closed = true;
+        for (self.outbox.items) |frame| std.heap.smp_allocator.free(frame);
+        self.outbox.deinit(std.heap.smp_allocator);
+        self.outbox = .empty;
+        self.outbox_bytes = 0;
     }
     fn sinkRetain(ptr: *anyopaque) void {
         const self: *Session = @ptrCast(@alignCast(ptr));
@@ -266,100 +380,127 @@ pub const Session = struct {
 
     // --- the read loop (the connection's own thread)
 
-    /// Serves the connection until it closes. `leftover` holds bytes the client
-    /// sent after the handshake that the HTTP reader already buffered.
+    /// Serves the connection until it closes, on the calling thread
+    /// (thread-per-connection and pool strategies). `leftover` holds bytes the
+    /// client sent after the handshake that the HTTP reader already buffered.
     pub fn run(self: *Session, leftover: []const u8, handler: Handler) !void {
-        const allocator = std.heap.smp_allocator;
+        const read_buffer = try std.heap.smp_allocator.alloc(u8, 16 * 1024);
+        defer std.heap.smp_allocator.free(read_buffer);
+        try self.begin(leftover, handler, read_buffer);
+        defer self.end();
+        _ = self.step(false);
+    }
+
+    /// Joins the hub, sets up reading (from `read_buffer`, which must outlive
+    /// the session) and delivers the open event.
+    pub fn begin(self: *Session, leftover: []const u8, handler: Handler, read_buffer: []u8) !void {
         const now = nowMs(self.io);
         self.last_seen_ms.store(now, .release);
         self.last_ping_ms.store(now, .release);
+        self.handler = handler;
+        self.raw = self.stream.reader(self.io, read_buffer);
+        self.prefixed = .{ .leftover = leftover, .inner = &self.raw.interface };
+        self.assembler = ws.Assembler.init(std.heap.smp_allocator, self.spec.max_message_bytes);
+        errdefer self.assembler.deinit();
         self.id = try hub().register(self.io, self.sink());
+        errdefer hub().unregister(self.io, self.id);
         try Registry.add(self.io, self);
-        defer self.finish();
-
-        const read_buffer = try allocator.alloc(u8, 16 * 1024);
-        defer allocator.free(read_buffer);
-        var raw = self.stream.reader(self.io, read_buffer);
-        var prefixed = Prefixed{ .leftover = leftover, .inner = &raw.interface };
-
-        var assembler = ws.Assembler.init(allocator, self.spec.max_message_bytes);
-        defer assembler.deinit();
-        var payload: std.ArrayList(u8) = .empty;
-        defer payload.deinit(allocator);
-
         handler.call(handler.ptr, self, .{ .kind = .open }) catch |err| {
             self.close(ws.CloseCode.internal_error, @errorName(err));
         };
+    }
 
-        var close_event: Event = .{ .kind = .close, .close_code = 1006 };
-        // After the server sends a close (protocol error, handler failure), keep
-        // reading and discarding until the peer's close arrives: closing a socket
-        // with unread data makes the kernel reset it, and the peer would never
-        // see the close frame. The supervisor ends this after a grace period.
-        var draining = false;
+    /// True when received bytes are waiting to be handled.
+    pub fn hasBuffered(self: *Session) bool {
+        return self.prefixed.leftover.len > 0 or self.raw.interface.bufferedLen() > 0;
+    }
+
+    pub const Step = enum { idle, closed };
+
+    /// Reads and handles frames. With `park_when_idle` it returns `.idle` once
+    /// everything received so far is handled (the caller waits for the socket
+    /// to be readable again, then steps again); otherwise it reads until the
+    /// connection ends. `.closed`: call `end`.
+    pub fn step(self: *Session, park_when_idle: bool) Step {
+        const allocator = std.heap.smp_allocator;
+        var first = true;
         while (!self.shut.load(.acquire)) {
+            if (park_when_idle and !first and !self.hasBuffered()) return .idle;
+            first = false;
             var head: [14]u8 = undefined;
-            prefixed.readExact(head[0..2]) catch break;
+            self.prefixed.readExact(head[0..2]) catch return .closed;
             const length_bytes: usize = switch (head[1] & 0x7F) {
                 126 => @as(usize, 2),
                 127 => @as(usize, 8),
                 else => @as(usize, 0),
             };
             const extra = length_bytes + 4;
-            prefixed.readExact(head[2 .. 2 + extra]) catch break;
-            const header = (ws.parseHeader(head[0 .. 2 + extra], if (draining) std.math.maxInt(u63) else self.spec.max_frame_bytes) catch |err| {
-                if (draining) break;
+            self.prefixed.readExact(head[2 .. 2 + extra]) catch return .closed;
+            const header = (ws.parseHeader(head[0 .. 2 + extra], if (self.draining) std.math.maxInt(u63) else self.spec.max_frame_bytes) catch |err| {
+                if (self.draining) return .closed;
                 self.close(ws.closeCodeFor(err), @errorName(err));
-                close_event.close_code = ws.closeCodeFor(err);
-                if (err != error.FrameTooBig) break; // framing is lost; nothing to drain
-                draining = true;
+                self.close_event.close_code = ws.closeCodeFor(err);
+                if (err != error.FrameTooBig) return .closed; // framing is lost; nothing to drain
+                self.draining = true;
                 // The header was valid apart from its size: skip its payload.
                 const length: u64 = switch (length_bytes) {
                     2 => std.mem.readInt(u16, head[2..4], .big),
                     8 => std.mem.readInt(u64, head[2..10], .big),
                     else => head[1] & 0x7F,
                 };
-                prefixed.discard(length) catch break;
+                self.prefixed.discard(length) catch return .closed;
                 continue;
             }).?;
-            if (!draining and self.close_sent) draining = true; // the handler called ws:close
-            if (draining) {
-                if (header.opcode == .close) break;
-                prefixed.discard(header.payload_len) catch break;
+            if (!self.draining and self.close_sent) self.draining = true; // the handler called ws:close
+            if (self.draining) {
+                if (header.opcode == .close) return .closed;
+                self.prefixed.discard(header.payload_len) catch return .closed;
                 continue;
             }
-            try payload.resize(allocator, @intCast(header.payload_len));
-            prefixed.readExact(payload.items) catch break;
-            ws.unmask(payload.items, header.mask, 0);
+            self.payload.resize(allocator, @intCast(header.payload_len)) catch {
+                self.close(ws.CloseCode.internal_error, "OutOfMemory");
+                return .closed;
+            };
+            self.prefixed.readExact(self.payload.items) catch return .closed;
+            ws.unmask(self.payload.items, header.mask, 0);
             self.last_seen_ms.store(nowMs(self.io), .release);
 
-            const event = assembler.feedFrame(header, payload.items) catch |err| {
+            const event = self.assembler.feedFrame(header, self.payload.items) catch |err| {
                 self.close(ws.closeCodeFor(err), @errorName(err));
-                close_event.close_code = ws.closeCodeFor(err);
-                draining = true;
+                self.close_event.close_code = ws.closeCodeFor(err);
+                self.draining = true;
                 continue;
             };
             switch (event) {
                 .none, .pong => {},
-                .ping => |data| self.sendFrame(.pong, data) catch break,
+                .ping => |data| self.sendFrame(.pong, data) catch return .closed,
                 .close => |c| {
-                    close_event.close_code = c.code orelse 1005;
-                    close_event.close_reason = c.reason;
+                    self.close_event.close_code = c.code orelse 1005;
+                    self.close_event.close_reason = c.reason;
                     if (!self.close_sent) {
                         var buffer: [125]u8 = undefined;
                         self.sendFrame(.close, ws.closePayload(&buffer, c.code orelse ws.CloseCode.normal, "")) catch {};
                     }
-                    break;
+                    return .closed;
                 },
-                .message => |m| handler.call(handler.ptr, self, .{ .kind = .message, .data = m.data, .message_kind = m.kind }) catch |err| {
+                .message => |m| self.handler.call(self.handler.ptr, self, .{ .kind = .message, .data = m.data, .message_kind = m.kind }) catch |err| {
                     self.close(ws.CloseCode.internal_error, @errorName(err));
-                    close_event.close_code = ws.CloseCode.internal_error;
-                    draining = true;
+                    self.close_event.close_code = ws.CloseCode.internal_error;
+                    self.draining = true;
                 },
             }
         }
-        // The reason may point into `payload`, which is still alive here.
-        handler.call(handler.ptr, self, close_event) catch {};
+        return .closed;
+    }
+
+    /// Delivers the close event, leaves the hub and frees the read side.
+    pub fn end(self: *Session) void {
+        // The reason may point into `payload`, still alive here.
+        self.handler.call(self.handler.ptr, self, self.close_event) catch {};
+        self.closeOutbox();
+        self.finish();
+        self.assembler.deinit();
+        self.payload.deinit(std.heap.smp_allocator);
     }
 
     fn finish(self: *Session) void {

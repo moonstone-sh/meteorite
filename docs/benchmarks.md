@@ -346,6 +346,7 @@ Interpretation: hybrid static Zig routes are no longer capped at ~55k under `fas
 `fast_http` now has explicit strategy labels:
 
 - `fast_http_threaded_probe`: the original high-throughput probe, using one detached worker thread per accepted connection. It is intentionally unbounded and is not presented as a production strategy.
+- `fast_http_event_loop`: fixed loop and worker threads; idle keep-alive connections and WebSocket sessions are parked in epoll/kqueue. Compared with the others by `bench/strategies.sh`; see `docs/event-loop.md`.
 - `fast_http_pool`: bounded worker-pool strategy. The main thread accepts sockets and enqueues them into a fixed-size queue. Workers default to `std.Thread.getCpuCount()` when `-Dfast-http-workers=0`. When the queue is full, the connection is closed and `dropped_connections` is incremented.
 
 Build knobs:

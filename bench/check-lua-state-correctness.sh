@@ -47,7 +47,7 @@ Options:
   --target TARGET         meteorite | hono-bun | hono-node (default: meteorite)
   --mode MODE             release-static or release-hybrid, for Meteorite only (default: release-static)
   --backend BACKEND       std_http or fast_http, for Meteorite only (default: std_http)
-  --fast-http-strategy S  threaded_probe or pool (default: threaded_probe)
+  --fast-http-strategy S  threaded_probe, pool or event_loop (default: threaded_probe)
   --fast-http-workers N   pool workers; 0 means CPU count (default: 0)
   --fast-http-queue N     pool queue limit (default: 1024)
   --router-dispatch MODE  method_buckets, static_fast_path, param_matchers, or legacy_scan (default: method_buckets)
@@ -116,7 +116,7 @@ case "$BACKEND" in
 esac
 
 case "$FAST_HTTP_STRATEGY" in
-  threaded_probe|pool) ;;
+  threaded_probe|pool|event_loop) ;;
   *) echo "unsupported fast-http-strategy: $FAST_HTTP_STRATEGY" >&2; exit 2 ;;
 esac
 
