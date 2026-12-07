@@ -438,22 +438,60 @@ test "websocket options are validated" (function()
   end, "ping_interval_ms must be shorter than idle_timeout_ms", "ping slower than idle timeout")
 end)
 
-test "legacy multipart route option fails explicitly" (function()
-  local app = m.app({ name = "multipart-legacy-fail" })
-  test.assert_error(function()
-    app:post("/upload", { multipart = { max_parts = 8 } }, function() end)
-  end, "does not support multipart form parsing", "legacy multipart diagnostic")
+test "multipart routes carry explicit limits" (function()
+  local app = m.app({ name = "multipart" })
+  local limits = { max_parts = 8, max_field_bytes = 4096, max_file_bytes = 1024 * 1024, max_body_bytes = 2 * 1024 * 1024 }
+  app:post("/upload", { multipart = limits }, function() end)
+  app:put({
+    route = "/packs/:id",
+    params = { id = m.slug() },
+    body = { multipart = { max_parts = 2, max_field_bytes = 64, max_file_bytes = 10, max_body_bytes = 100, temp_dir = "/var/tmp" } },
+    handler = function() end,
+  })
+  local graph = app:normalize({ mode = "dev" })
+  local legacy, canonical = graph.routes[1].multipart, graph.routes[2].multipart
+  test.assert_eq(legacy.enabled, true, "legacy form enabled")
+  test.assert_eq(legacy.max_file_bytes, 1024 * 1024, "limits kept")
+  test.assert_eq(legacy.temp_dir, "", "temp dir defaults to the runtime's")
+  test.assert_eq(canonical.max_parts, 2, "canonical body.multipart form")
+  test.assert_eq(canonical.temp_dir, "/var/tmp", "temp dir kept")
 end)
 
-test "canonical multipart body option fails explicitly" (function()
-  local app = m.app({ name = "multipart-canonical-fail" })
+test "multipart routes are refused on the native IPC backend" (function()
+  local app = m.app({ name = "multipart-ipc" })
+  app:post("/upload", { multipart = { max_parts = 1, max_field_bytes = 1, max_file_bytes = 1, max_body_bytes = 1 } }, function() end)
   test.assert_error(function()
-    app:post({
-      route = "/upload",
-      body = { multipart = { max_parts = 8 } },
-      handler = function() end,
-    })
-  end, "temp-file policy", "canonical multipart diagnostic")
+    app:normalize({ mode = "dev", backend = "ipc_unixsocket" })
+  end, "backend-incompatible multipart route", "ipc refused")
+end)
+
+test "multipart options are validated" (function()
+  local app = m.app({ name = "multipart-bad" })
+  local ok = { max_parts = 8, max_field_bytes = 4096, max_file_bytes = 1024, max_body_bytes = 2048 }
+  local function with(changes)
+    local copy = {}
+    for k, v in pairs(ok) do copy[k] = v end
+    for k, v in pairs(changes) do copy[k] = v end
+    return copy
+  end
+  test.assert_error(function()
+    app:post("/a", { multipart = { max_parts = 8 } }, function() end)
+  end, "missing required multipart limit", "limits are required")
+  test.assert_error(function()
+    app:post("/b", { multipart = with({ max_prts = 1 }) }, function() end)
+  end, "unknown multipart option: max_prts", "typo")
+  test.assert_error(function()
+    app:post("/c", { multipart = with({ max_parts = 0 }) }, function() end)
+  end, "must be a positive integer", "zero")
+  test.assert_error(function()
+    app:post("/d", { multipart = with({ max_file_bytes = 4096 }) }, function() end)
+  end, "cannot exceed max_body_bytes", "file larger than body")
+  test.assert_error(function()
+    app:get("/e", { multipart = ok }, function() end)
+  end, "POST, PUT and PATCH", "GET refused")
+  test.assert_error(function()
+    app:post("/f", { multipart_body = ok }, function() end)
+  end, "use `multipart`", "old option name")
 end)
 
 test.run()

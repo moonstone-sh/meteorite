@@ -25,6 +25,8 @@ pub const BackendContract = struct {
 };
 
 pub const meteorite_pattern_module = @import("meteorite_pattern");
+/// multipart/form-data parsing (docs/multipart.md); `Form` is what ctx.form() returns.
+pub const multipart = @import("server/multipart.zig");
 pub const DfaMatcher = meteorite_pattern_module.DfaMatcher;
 pub const patterns = meteorite_pattern_module.patterns;
 
@@ -42,6 +44,7 @@ pub fn compile(comptime spec: anytype) type {
         const ws_session = @import("server/ws_session.zig");
         const stream_response = @import("server/stream_response.zig");
         const sse_events = @import("server/sse.zig");
+        const multipart_form = @import("server/multipart.zig");
         const server_static = @import("server/static_files.zig");
         const server_limits = @import("server/request_limits.zig");
         const lua_unavailable = @import("server/lua_runtime_unavailable.zig");
@@ -58,6 +61,20 @@ pub fn compile(comptime spec: anytype) type {
 
         pub fn run(io: Io) !void {
             try serve(io, .{});
+        }
+
+        /// Where multipart file parts are written while a request runs, unless
+        /// the route sets `temp_dir`. main.zig sets it from TMPDIR / TEMP.
+        var upload_temp_dir: []const u8 = "";
+
+        pub fn setUploadTempDir(dir: []const u8) void {
+            upload_temp_dir = dir;
+        }
+
+        fn uploadTempDir(route_dir: []const u8) []const u8 {
+            if (route_dir.len > 0) return route_dir;
+            if (upload_temp_dir.len > 0) return upload_temp_dir;
+            return if (@import("builtin").os.tag == .windows) "." else "/tmp";
         }
 
         pub fn serve(io: Io, config: ListenConfig) !void {
@@ -425,19 +442,22 @@ pub fn compile(comptime spec: anytype) type {
                 try respondValidationError(request, validation_error);
                 return true;
             }
-            if (!try enforceBodyLimit(allocator, request, route)) return true;
-            if (try validateJsonBody(route.validation.json_body, request, allocator)) |validation_error| {
+            if (comptime route.multipart.enabled) {
+                if (!try enforceMultipartLength(request, route)) return true;
+            } else if (!try enforceBodyLimit(allocator, request, route)) return true;
+            if (comptime !route.multipart.enabled) if (try validateJsonBody(route.validation.json_body, request, allocator)) |validation_error| {
                 try respondValidationError(request, validation_error);
                 return true;
-            }
-            if (!jsonContentTypeValid(request)) {
+            };
+            if (comptime !route.multipart.enabled) if (!jsonContentTypeValid(request)) {
                 if (try validateFormBody(route.validation.form_body, request)) |validation_error| {
                     try respondValidationError(request, validation_error);
                     return true;
                 }
-            }
+            };
             var ctx = Context{ .allocator = allocator, .io = io, .request = request, .captures = captures, .route = route };
             defer ctx.finishStreams();
+            defer ctx.releaseForm();
             if (executeScopePlugins(route, &ctx) catch |err| return respondRouteError(&ctx, err)) {
                 try ctx.commitResponse();
                 return true;
@@ -448,6 +468,26 @@ pub fn compile(comptime spec: anytype) type {
             }
             if (try executeRouteBody(route, &ctx, allocator, io, request, captures)) return true;
             try ctx.commitResponse();
+            return true;
+        }
+
+        /// Multipart routes read the body as a stream, so only its declared
+        /// length is checked up front (docs/multipart.md).
+        fn enforceMultipartLength(request: *backend.Request, comptime route: graph.Route) !bool {
+            if (comptime !@hasDecl(backend, "bodyStream")) {
+                @compileError("multipart routes need an HTTP backend (fast_http, std_http or unix_socket_http)");
+            }
+            const length = backend.bodyLength(request) orelse {
+                request.close_after_response = true;
+                try backend.respondText(request, 411, "multipart uploads need a content-length");
+                return false;
+            };
+            if (length > route.multipart.max_body_bytes) {
+                std.debug.print("multipart body exceeded route limit\n\nroute: {s} {s}\nmax_body_bytes: {d}\n", .{ @tagName(route.method), route.raw_path, route.multipart.max_body_bytes });
+                request.close_after_response = true;
+                try backend.respondText(request, 413, "payload too large");
+                return false;
+            }
             return true;
         }
 
@@ -714,6 +754,9 @@ pub fn compile(comptime spec: anytype) type {
             sse_keepalive_ms: u32 = 15_000,
             sse_last_write_ms: i64 = 0,
             sse_last: ?sse_events.Message = null,
+            /// The parsed multipart body (docs/multipart.md), freed after the request.
+            form_value: ?*multipart_form.Form = null,
+            form_failed: bool = false,
 
             pub fn method(self: *Context) Method {
                 return backendMethod(backend.method(self.request));
@@ -979,7 +1022,75 @@ pub fn compile(comptime spec: anytype) type {
             }
 
             pub fn body(self: *Context) ![]const u8 {
+                if (self.route.multipart.enabled) return error.MultipartRouteUseForm;
                 return context_request.body(self);
+            }
+
+            /// The multipart form of a route declared with `multipart = {...}`,
+            /// parsed on first call: fields in memory, files in temp files that
+            /// are deleted after the request unless moved with `Form.save`.
+            /// A body that breaks a limit or is malformed gets its 413/400/415
+            /// response here, and the call returns error.MultipartRejected: the
+            /// handler should just return.
+            pub fn form(self: *Context) !*multipart_form.Form {
+                if (self.form_value) |value| return value;
+                if (self.form_failed) return error.MultipartRejected;
+                if (!self.route.multipart.enabled) return error.MultipartNotDeclared;
+                if (comptime !@hasDecl(backend, "bodyStream")) return error.MultipartUnavailable;
+                const parsed = parseForm(self, self.route.multipart) catch |err| {
+                    self.form_failed = true;
+                    if (err == error.MultipartRejected) return err;
+                    const status = multipart_form.statusFor(err);
+                    std.debug.print("multipart rejected route={s} status={d} error={s}\n", .{ self.route.raw_path, status, @errorName(err) });
+                    self.request.close_after_response = true;
+                    if (!self.response_committed) {
+                        try backend.respondText(self.request, status, multipart_form.messageFor(err));
+                        self.response_committed = true;
+                        self.response_staged = false;
+                        self.responded = true;
+                    }
+                    return error.MultipartRejected;
+                };
+                self.form_value = parsed;
+                return parsed;
+            }
+
+            fn parseForm(self: *Context, limits: graph.MultipartSpec) !*multipart_form.Form {
+                const content_type = backend.header(self.request, "content-type") orelse return error.NotMultipart;
+                const boundary_value = try multipart_form.boundaryFrom(content_type);
+                // The boundary lives in header memory that std_http's body reader
+                // invalidates: copy it first.
+                const boundary_copy = try self.allocator.dupe(u8, boundary_value);
+                const buffer = try self.allocator.alloc(u8, 64 * 1024);
+                const reader = backend.bodyStream(self.request, buffer) catch |err| switch (err) {
+                    error.ExpectationFailed => return error.Malformed,
+                    else => return err,
+                };
+                const result = try self.allocator.create(multipart_form.Form);
+                result.* = multipart_form.parse(self.allocator, self.io, reader, boundary_copy, .{
+                    .max_parts = limits.max_parts,
+                    .max_field_bytes = limits.max_field_bytes,
+                    .max_file_bytes = limits.max_file_bytes,
+                }, uploadTempDir(limits.temp_dir)) catch |err| {
+                    backend.bodyStreamDone(self.request, false);
+                    return err;
+                };
+                backend.bodyStreamDone(self.request, true);
+                return result;
+            }
+
+            /// Deletes the temp files of the form that were not saved.
+            pub fn releaseForm(self: *Context) void {
+                const read = self.form_value != null or self.form_failed;
+                if (self.form_value) |value| value.deinit();
+                self.form_value = null;
+                if (comptime @hasDecl(backend, "abandonBody")) {
+                    // Answered without reading the upload: a client waiting for
+                    // 100 Continue never sends the body, so do not wait to drain it.
+                    if (self.route.multipart.enabled and !read and backend.header(self.request, "expect") != null) {
+                        backend.abandonBody(self.request);
+                    }
+                }
             }
 
             pub fn text(self: *Context, status: u16, response_body: []const u8) !void {

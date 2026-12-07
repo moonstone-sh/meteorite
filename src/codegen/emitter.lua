@@ -153,6 +153,7 @@ local function route_shape_descriptor(route)
     method = helpers.method_enum(route.method),
     raw_path = route.raw_path,
     websocket = route.websocket,
+    multipart = route.multipart,
     path = { segments = segments },
     params = params,
     query = query,
@@ -343,6 +344,20 @@ function emitter.emit(app, opts)
   local backend = opts.backend or "fast_http"
   fs.mkdir_p(output)
   local graph = app:normalize({ mode = mode })
+  if backend == "ipc_unixsocket" then
+    for _, route in ipairs(graph.routes) do
+      if route.multipart then
+        error(table.concat({
+          "backend-incompatible multipart route",
+          "",
+          "backend: ipc_unixsocket",
+          "route: " .. tostring(route.method) .. " " .. tostring(route.raw_path),
+          "",
+          "hint: multipart uploads need an HTTP backend (fast_http, std_http or ipc_unixsocket_http); see docs/multipart.md.",
+        }, "\n"), 0)
+      end
+    end
+  end
   graph = graph_emit.prepare_graph(graph, output, mode)
   local routes_zon = {}
   for _, route in ipairs(graph.routes) do routes_zon[#routes_zon + 1] = report.route_to_zon(route) end
