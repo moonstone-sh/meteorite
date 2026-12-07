@@ -414,3 +414,39 @@ pub fn ws_after_hook(ctx: anytype) !void {
         try ctx.wsSend(.text, "after-hook");
     }
 }
+
+// --- Streaming fixtures (fixtures/apps/stream-service) -------------------
+
+/// Typed Zig handler streaming a file.
+pub fn stream_zig_file(ctx: anytype) !void {
+    ctx.sendFile(".meteorite/stream-fixture/small.txt", .{ .download_name = "zig.txt" }) catch |err| switch (err) {
+        error.FileNotFound => return ctx.text(404, "not found"),
+        else => return err,
+    };
+}
+
+/// Typed Zig handler: chunked stream, then SSE in another route.
+pub fn stream_zig_chunked(ctx: anytype) !void {
+    try ctx.streamBegin(200, "text/plain", null, &.{});
+    for (0..3) |i| {
+        var buf: [16]u8 = undefined;
+        try ctx.streamWrite(try std.fmt.bufPrint(&buf, "part{d};", .{i}));
+    }
+    try ctx.streamEnd();
+}
+
+pub fn stream_zig_sse(ctx: anytype) !void {
+    const events = try ctx.sse(.{ .keepalive_ms = 500 });
+    try events.subscribe("zig-news");
+    try events.send("zig hello", .{ .event = "greeting" });
+    while (true) {
+        const next_message = events.next(null) catch |err| switch (err) {
+            error.ClientDisconnected => return,
+            else => return err,
+        } orelse continue;
+        events.send(next_message.data, .{ .event = next_message.topic }) catch |err| switch (err) {
+            error.ClientDisconnected => return,
+            else => return err,
+        };
+    }
+}

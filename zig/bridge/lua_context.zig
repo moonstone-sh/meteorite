@@ -37,6 +37,9 @@ const l_ws_unsubscribe = lua_bindings.l_ws_unsubscribe;
 const l_ws_get = lua_bindings.l_ws_get;
 const l_ws_set = lua_bindings.l_ws_set;
 const l_publish = lua_bindings.l_publish;
+const l_stream = lua_bindings.l_stream;
+const l_send_file = lua_bindings.l_send_file;
+const l_sse = lua_bindings.l_sse;
 const l_zig = lua_bindings.l_zig;
 const l_get = lua_bindings.l_get;
 const l_set = lua_bindings.l_set;
@@ -149,6 +152,9 @@ fn pushCoreContextMethods(L: *c.lua_State) void {
     pushMethod(L, "shared_counter", l_shared_counter);
     pushMethod(L, "worker_counter", l_worker_counter);
     pushMethod(L, "publish", l_publish);
+    pushMethod(L, "stream", l_stream);
+    pushMethod(L, "send_file", l_send_file);
+    pushMethod(L, "sse", l_sse);
 }
 
 /// `ctx.ws` for WebSocket routes: the event and per-connection methods.

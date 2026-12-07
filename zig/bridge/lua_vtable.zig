@@ -43,7 +43,68 @@ pub const VTable = struct {
     ws_get: *const fn (ctx: *anyopaque, key: []const u8) ?[]const u8,
     ws_set: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
     publish: *const fn (ctx: *anyopaque, topic: []const u8, binary: bool, data: []const u8) anyerror!usize,
+    begin_stream_with: *const fn (ctx: *anyopaque, status: u16, content_type: []const u8, content_length: ?u64, headers: []const Header) anyerror!void,
+    send_file: *const fn (ctx: *anyopaque, path: []const u8, content_type: []const u8, download_name: []const u8, headers: []const Header) anyerror!void,
+    sse_begin: *const fn (ctx: *anyopaque, keepalive_ms: u32, retry_ms: ?u32) anyerror!void,
+    sse_send: *const fn (ctx: *anyopaque, data: []const u8, event: []const u8, id: []const u8, retry_ms: ?u32) anyerror!void,
+    sse_comment: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
+    sse_subscribe: *const fn (ctx: *anyopaque, topic: []const u8) anyerror!void,
+    sse_unsubscribe: *const fn (ctx: *anyopaque, topic: []const u8) anyerror!void,
+    sse_next: *const fn (ctx: *anyopaque, timeout_ms: ?u32) anyerror!?SseMessage,
+    sse_closed: *const fn (ctx: *anyopaque) bool,
 };
+
+/// A message published to a topic an SSE stream subscribed to; valid until
+/// the next `sse_next` call.
+pub const SseMessage = struct { topic: []const u8, data: []const u8, binary: bool };
+
+fn streamVTableEntries(comptime Ctx: type) type {
+    return struct {
+        const has_stream = @hasDecl(Ctx, "sendFile");
+        const has_sse = @hasDecl(Ctx, "sseBegin");
+
+        fn cast(ptr: *anyopaque) *Ctx {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn beginWith(ptr: *anyopaque, status: u16, content_type: []const u8, content_length: ?u64, headers: []const Header) anyerror!void {
+            if (comptime !has_stream) return error.StreamingUnsupported;
+            return cast(ptr).beginStreamWith(status, content_type, content_length, headers);
+        }
+        fn sendFile(ptr: *anyopaque, path: []const u8, content_type: []const u8, download_name: []const u8, headers: []const Header) anyerror!void {
+            if (comptime !has_stream) return error.StreamingUnsupported;
+            return cast(ptr).sendFile(path, .{ .content_type = content_type, .download_name = download_name }, headers);
+        }
+        fn sseBegin(ptr: *anyopaque, keepalive_ms: u32, retry_ms: ?u32) anyerror!void {
+            if (comptime !has_sse) return error.SseUnavailable;
+            return cast(ptr).sseBegin(.{ .keepalive_ms = keepalive_ms, .retry_ms = retry_ms });
+        }
+        fn sseSend(ptr: *anyopaque, data: []const u8, event: []const u8, id: []const u8, retry_ms: ?u32) anyerror!void {
+            if (comptime !has_sse) return error.SseUnavailable;
+            return cast(ptr).sseSend(data, .{ .event = event, .id = id, .retry_ms = retry_ms });
+        }
+        fn sseComment(ptr: *anyopaque, text: []const u8) anyerror!void {
+            if (comptime !has_sse) return error.SseUnavailable;
+            return cast(ptr).sseComment(text);
+        }
+        fn sseSubscribe(ptr: *anyopaque, topic: []const u8) anyerror!void {
+            if (comptime !has_sse) return error.SseUnavailable;
+            return cast(ptr).sseSubscribe(topic);
+        }
+        fn sseUnsubscribe(ptr: *anyopaque, topic: []const u8) anyerror!void {
+            if (comptime !has_sse) return error.SseUnavailable;
+            return cast(ptr).sseUnsubscribe(topic);
+        }
+        fn sseNext(ptr: *anyopaque, timeout_ms: ?u32) anyerror!?SseMessage {
+            if (comptime !has_sse) return error.SseUnavailable;
+            const message = (try cast(ptr).sseNext(timeout_ms)) orelse return null;
+            return .{ .topic = message.topic, .data = message.data, .binary = message.kind == .binary };
+        }
+        fn sseClosed(ptr: *anyopaque) bool {
+            if (comptime !has_sse) return true;
+            return cast(ptr).sseClosed();
+        }
+    };
+}
 
 /// The current WebSocket event, as Lua sees it in `ctx.ws`.
 pub const WsInfo = struct {
@@ -283,6 +344,15 @@ pub fn makeVTable(comptime Ctx: type) VTable {
         .ws_get = wsVTableEntries(Ctx).get,
         .ws_set = wsVTableEntries(Ctx).set,
         .publish = wsVTableEntries(Ctx).publish,
+        .begin_stream_with = streamVTableEntries(Ctx).beginWith,
+        .send_file = streamVTableEntries(Ctx).sendFile,
+        .sse_begin = streamVTableEntries(Ctx).sseBegin,
+        .sse_send = streamVTableEntries(Ctx).sseSend,
+        .sse_comment = streamVTableEntries(Ctx).sseComment,
+        .sse_subscribe = streamVTableEntries(Ctx).sseSubscribe,
+        .sse_unsubscribe = streamVTableEntries(Ctx).sseUnsubscribe,
+        .sse_next = streamVTableEntries(Ctx).sseNext,
+        .sse_closed = streamVTableEntries(Ctx).sseClosed,
     };
 }
 

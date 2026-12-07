@@ -40,6 +40,8 @@ pub fn compile(comptime spec: anytype) type {
         const http_date = @import("server/http_date.zig");
         const websocket = @import("server/websocket.zig");
         const ws_session = @import("server/ws_session.zig");
+        const stream_response = @import("server/stream_response.zig");
+        const sse_events = @import("server/sse.zig");
         const server_static = @import("server/static_files.zig");
         const server_limits = @import("server/request_limits.zig");
         const lua_unavailable = @import("server/lua_runtime_unavailable.zig");
@@ -435,6 +437,7 @@ pub fn compile(comptime spec: anytype) type {
                 }
             }
             var ctx = Context{ .allocator = allocator, .io = io, .request = request, .captures = captures, .route = route };
+            defer ctx.finishStreams();
             if (executeScopePlugins(route, &ctx) catch |err| return respondRouteError(&ctx, err)) {
                 try ctx.commitResponse();
                 return true;
@@ -448,8 +451,30 @@ pub fn compile(comptime spec: anytype) type {
             return true;
         }
 
-        /// Sessions running on pool workers (the pool strategy keeps one worker free for HTTP).
-        var pooled_ws_sessions = std.atomic.Value(u32).init(0);
+        /// Long-lived connections (WebSocket sessions, SSE streams) running on
+        /// pool workers: the pool strategy keeps one worker free for HTTP.
+        var pooled_long_lived = std.atomic.Value(u32).init(0);
+
+        /// Claims a pool worker for a long-lived connection; false when only the
+        /// HTTP reserve is left. Always true for thread-per-connection.
+        fn acquireLongLived() bool {
+            if (comptime !backend.pooled_connections) return true;
+            const configured: u32 = if (@hasDecl(backend, "configured_workers")) backend.configured_workers else 0;
+            const workers: u32 = if (configured > 0) configured else @intCast(std.Thread.getCpuCount() catch 1);
+            if (pooled_long_lived.fetchAdd(1, .acq_rel) + 1 >= workers) {
+                _ = pooled_long_lived.fetchSub(1, .acq_rel);
+                return false;
+            }
+            return true;
+        }
+
+        fn releaseLongLived() void {
+            if (comptime backend.pooled_connections) _ = pooled_long_lived.fetchSub(1, .acq_rel);
+        }
+
+        /// Backends that serve one connection at a time from the accept loop
+        /// cannot hold a connection open without stopping everyone else.
+        const concurrent_backend = backend.threaded_connections or backend.pooled_connections;
 
         fn respondUpgradeError(request: *backend.Request, err: websocket.UpgradeError) !void {
             request.close_after_response = true;
@@ -499,7 +524,7 @@ pub fn compile(comptime spec: anytype) type {
                 // A session holds its connection's thread until it closes; backends
                 // that serve connections one at a time from the accept loop would
                 // stop serving everyone else.
-                if (!backend.threaded_connections and !backend.pooled_connections)
+                if (!concurrent_backend)
                     @compileError("WebSocket route " ++ route.raw_path ++ " needs a concurrent backend: -Dbackend=fast_http (threaded_probe or pool); this backend serves one connection at a time");
                 switch (route.handler) {
                     .inline_lua, .lua_file, .zig_symbol, .zig_file => {},
@@ -520,18 +545,11 @@ pub fn compile(comptime spec: anytype) type {
                 return backend.respondText(request, 503, "too many websocket connections");
             }
             defer Slots.release();
-            if (comptime backend.pooled_connections) {
-                const configured: u32 = if (@hasDecl(backend, "configured_workers")) backend.configured_workers else 0;
-                const workers: u32 = if (configured > 0) configured else @intCast(std.Thread.getCpuCount() catch 1);
-                if (pooled_ws_sessions.fetchAdd(1, .acq_rel) + 1 >= workers) {
-                    _ = pooled_ws_sessions.fetchSub(1, .acq_rel);
-                    request.close_after_response = true;
-                    return backend.respondText(request, 503, "websocket capacity of the worker pool reached");
-                }
+            if (!acquireLongLived()) {
+                request.close_after_response = true;
+                return backend.respondText(request, 503, "websocket capacity of the worker pool reached");
             }
-            defer if (comptime backend.pooled_connections) {
-                _ = pooled_ws_sessions.fetchSub(1, .acq_rel);
-            };
+            defer releaseLongLived();
 
             var head_buffer: [256]u8 = undefined;
             const head = try websocket.writeUpgradeResponse(&head_buffer, key);
@@ -687,6 +705,15 @@ pub fn compile(comptime spec: anytype) type {
             /// Set for WebSocket routes while a session runs (see docs/websockets.md).
             ws: ?*ws_session.Session = null,
             ws_event: ws_session.Event = .{ .kind = .open },
+            /// Streamed response state (docs/streaming.md).
+            stream_open: bool = false,
+            stream_head_only: bool = false,
+            stream_remaining: ?u64 = null,
+            /// Set while the handler serves a Server-Sent Events stream.
+            sse: ?*sse_events.Subscriber = null,
+            sse_keepalive_ms: u32 = 15_000,
+            sse_last_write_ms: i64 = 0,
+            sse_last: ?sse_events.Message = null,
 
             pub fn method(self: *Context) Method {
                 return backendMethod(backend.method(self.request));
@@ -807,8 +834,148 @@ pub fn compile(comptime spec: anytype) type {
             /// Publish to a topic from any handler. Inside a WebSocket route the
             /// sending connection is skipped.
             pub fn publish(self: *Context, topic: []const u8, kind: websocket.MessageKind, data: []const u8) !usize {
-                const result = if (self.ws) |session| try session.publish(topic, kind, data) else try ws_session.publish(self.io, topic, kind, data);
-                return result.delivered;
+                if (self.ws) |session| return (try session.publish(topic, kind, data)).delivered;
+                // An SSE stream does not hear its own publishes either.
+                const except: ?u64 = if (self.sse) |sub| sub.id else null;
+                return (try ws_session.hub().publish(self.io, topic, kind, data, except)).delivered;
+            }
+
+            // --- Server-Sent Events (docs/streaming.md) -----------------
+
+            pub const SseOptions = struct {
+                /// A comment line is sent when nothing else was written for this long.
+                keepalive_ms: u32 = 15_000,
+                /// Sent once as `retry:`, the client's reconnection delay.
+                retry_ms: ?u32 = null,
+                max_queued_messages: usize = 256,
+                max_queued_bytes: usize = 1 << 20,
+            };
+
+            fn nowMs(self: *Context) i64 {
+                return Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            }
+
+            /// Starts the event stream. It ends when the handler returns.
+            pub fn sseBegin(self: *Context, options: SseOptions) !void {
+                if (comptime !concurrent_backend or !@hasField(backend.Request, "stream")) return error.SseNeedsConcurrentBackend;
+                if (self.sse != null) return error.SseAlreadyStarted;
+                if (options.keepalive_ms == 0) return error.InvalidKeepalive;
+                if (!acquireLongLived()) {
+                    try self.text(503, "event stream capacity of the worker pool reached");
+                    try self.commitResponse();
+                    return error.SseCapacityReached;
+                }
+                errdefer releaseLongLived();
+                const headers = [_]backend.Header{
+                    .{ .name = "cache-control", .value = "no-cache" },
+                    .{ .name = "x-accel-buffering", .value = "no" },
+                };
+                try self.beginStreamWith(200, "text/event-stream; charset=utf-8", null, if (build_info.capability_http_headers) &headers else &.{});
+                const sub = try std.heap.smp_allocator.create(sse_events.Subscriber);
+                sub.* = sse_events.Subscriber.init(std.heap.smp_allocator, self.io, ws_session.hub(), .{
+                    .max_messages = options.max_queued_messages,
+                    .max_bytes = options.max_queued_bytes,
+                });
+                self.sse = sub;
+                self.sse_keepalive_ms = options.keepalive_ms;
+                self.sse_last_write_ms = self.nowMs();
+                if (options.retry_ms) |retry| {
+                    var buffer: [32]u8 = undefined;
+                    try self.sseWrite(try std.fmt.bufPrint(&buffer, "retry: {d}\n\n", .{retry}));
+                }
+            }
+
+            fn sseWrite(self: *Context, payload: []const u8) !void {
+                if (self.sse == null) return error.SseNotStarted;
+                try self.writeChunk(payload);
+                self.sse_last_write_ms = self.nowMs();
+            }
+
+            pub fn sseSend(self: *Context, data: []const u8, fields: sse_events.EventFields) !void {
+                var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+                defer out.deinit();
+                try sse_events.writeEvent(&out.writer, data, fields);
+                try self.sseWrite(out.written());
+            }
+
+            pub fn sseComment(self: *Context, text_value: []const u8) !void {
+                var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+                defer out.deinit();
+                try sse_events.writeComment(&out.writer, text_value);
+                try self.sseWrite(out.written());
+            }
+
+            pub fn sseSubscribe(self: *Context, topic: []const u8) !void {
+                const sub = self.sse orelse return error.SseNotStarted;
+                try sub.subscribe(topic);
+            }
+
+            pub fn sseUnsubscribe(self: *Context, topic: []const u8) !void {
+                const sub = self.sse orelse return error.SseNotStarted;
+                sub.unsubscribe(topic);
+            }
+
+            /// Waits for the next message published to a subscribed topic, up to
+            /// `timeout_ms` (null: until one arrives). Sends keep-alives while it
+            /// waits. Returns null on timeout; `error.ClientDisconnected` once the
+            /// client is gone. The message stays valid until the next call.
+            pub fn sseNext(self: *Context, timeout_ms: ?u32) !?sse_events.Message {
+                const sub = self.sse orelse return error.SseNotStarted;
+                if (self.sse_last) |last| {
+                    last.deinit(sub.allocator);
+                    self.sse_last = null;
+                }
+                const started = self.nowMs();
+                while (true) {
+                    const now = self.nowMs();
+                    var slice: i64 = 1000; // disconnect checks at least this often
+                    if (timeout_ms) |limit| {
+                        const left = @as(i64, limit) - (now - started);
+                        if (left <= 0) return null;
+                        slice = @min(slice, left);
+                    }
+                    const until_keepalive = @as(i64, self.sse_keepalive_ms) - (now - self.sse_last_write_ms);
+                    if (until_keepalive <= 0) {
+                        try self.sseComment("");
+                        continue;
+                    }
+                    slice = @min(slice, until_keepalive);
+                    switch (sub.wait(@intCast(@max(slice, 1)))) {
+                        .message => |next_message| {
+                            self.sse_last = next_message;
+                            return next_message;
+                        },
+                        .lagging => {
+                            self.request.close_after_response = true;
+                            return error.SubscriberLagging;
+                        },
+                        .timeout => if (self.sseClosed()) {
+                            self.request.close_after_response = true;
+                            return error.ClientDisconnected;
+                        },
+                    }
+                }
+            }
+
+            /// True once the client has gone away (POSIX; elsewhere the next
+            /// write notices).
+            pub fn sseClosed(self: *Context) bool {
+                if (comptime !@hasField(backend.Request, "stream")) return false;
+                return sse_events.peerClosed(self.request.stream.socket.handle);
+            }
+
+            /// Ends whatever the handler left open: an unfinished stream gets its
+            /// terminator, an SSE subscriber leaves the hub.
+            pub fn finishStreams(self: *Context) void {
+                if (self.stream_open) self.endStream() catch {};
+                if (self.sse) |sub| {
+                    if (self.sse_last) |last| last.deinit(sub.allocator);
+                    self.sse_last = null;
+                    sub.deinit();
+                    std.heap.smp_allocator.destroy(sub);
+                    self.sse = null;
+                    releaseLongLived();
+                }
             }
 
             pub fn body(self: *Context) ![]const u8 {
@@ -853,6 +1020,14 @@ pub fn compile(comptime spec: anytype) type {
 
             pub fn endStream(self: *Context) !void {
                 try context_response.endStream(self);
+            }
+
+            pub fn beginStreamWith(self: *Context, status: u16, content_type: []const u8, content_length: ?u64, headers: []const backend.Header) !void {
+                try context_response.beginStreamWith(self, status, content_type, content_length, headers);
+            }
+
+            pub fn sendFile(self: *Context, file_path: []const u8, options: stream_response.SendFileOptions, headers: []const backend.Header) !void {
+                try context_response.sendFile(self, file_path, options, headers);
             }
 
             pub fn meteoriteResponse(self: *Context) protocol.MeteoriteResponse {

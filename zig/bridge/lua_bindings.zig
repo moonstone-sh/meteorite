@@ -1148,3 +1148,215 @@ pub fn l_publish(L: ?*c.lua_State) callconv(.c) c_int {
     c.lua_pushinteger(L, @intCast(delivered));
     return 1;
 }
+
+// --- Streaming and Server-Sent Events (docs/streaming.md) ----------------
+// Writes return true, or false and "closed" once the client has gone away,
+// so producer loops can stop; other failures raise.
+
+fn pushClosed(L: ?*c.lua_State, reason: [:0]const u8) c_int {
+    c.lua_pushboolean(L, 0);
+    _ = c.lua_pushstring(L, reason.ptr);
+    return 2;
+}
+
+fn optionalU32Field(L: ?*c.lua_State, table_index: c_int, field: [:0]const u8) ?u32 {
+    _ = c.lua_getfield(L, table_index, field.ptr);
+    defer c.lua_pop(L, 1);
+    if (c.lua_isnumber(L, -1) == 0) return null;
+    const value = c.lua_tointegerx(L, -1, null);
+    if (value < 0) return null;
+    return @intCast(@min(value, std.math.maxInt(u32)));
+}
+
+fn headersField(L: ?*c.lua_State, table_index: c_int) !ResponseHeaders {
+    _ = c.lua_getfield(L, table_index, "headers");
+    defer c.lua_pop(L, 1);
+    if (c.lua_istable(L, -1) == false) return .{};
+    return parseHeadersTable(L, absoluteIndex(L, -1));
+}
+
+/// ctx:stream(status, content_type[, { headers = {...}, length = n }]) -> writer
+pub fn l_stream(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "stream") orelse return c.lua_error(L);
+    const status: u16 = @intCast(@max(100, @min(599, c.luaL_checkinteger(L, 2))));
+    const content_type = luaString(L, 3) orelse "application/octet-stream";
+    var headers: ResponseHeaders = .{};
+    var length: ?u64 = null;
+    if (c.lua_istable(L, 4)) {
+        headers = headersField(L, 4) catch |err| return luaError(L, "stream: invalid headers: {s}", .{@errorName(err)});
+        _ = c.lua_getfield(L, 4, "length");
+        if (c.lua_isnumber(L, -1) != 0) length = @intCast(@max(0, c.lua_tointegerx(L, -1, null)));
+        c.lua_pop(L, 1);
+    }
+    cur.vt.begin_stream_with(cur.ctx, status, content_type, length, headers.slice()) catch |err| {
+        if (err == error.ClientDisconnected) {
+            lua_vtable.markResponded();
+            return pushClosed(L, "closed");
+        }
+        return luaError(L, "stream failed: {s}", .{@errorName(err)});
+    };
+    // The handler's return value must not become a second response.
+    lua_vtable.markResponded();
+    c.lua_newtable(L);
+    pushMethod(L, "write", l_stream_obj_write);
+    pushMethod(L, "close", l_stream_obj_close);
+    return 1;
+}
+
+/// writer:write(chunk) -> true | false, "closed"
+pub fn l_stream_obj_write(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "stream:write") orelse return c.lua_error(L);
+    const chunk = luaString(L, 2) orelse return luaError(L, "stream:write: expected a string", .{});
+    cur.vt.write_chunk(cur.ctx, chunk) catch |err| {
+        if (err == error.ClientDisconnected) return pushClosed(L, "closed");
+        return luaError(L, "stream:write failed: {s}", .{@errorName(err)});
+    };
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// writer:close() -> true | false, "closed"
+pub fn l_stream_obj_close(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "stream:close") orelse return c.lua_error(L);
+    cur.vt.end_stream(cur.ctx) catch |err| {
+        if (err == error.ClientDisconnected) return pushClosed(L, "closed");
+        return luaError(L, "stream:close failed: {s}", .{@errorName(err)});
+    };
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// ctx:send_file(path[, { content_type, download_name, headers }])
+///   -> true | false, "not found" | false, "closed"
+pub fn l_send_file(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "send_file") orelse return c.lua_error(L);
+    const path = luaString(L, 2) orelse return luaError(L, "send_file: expected a path", .{});
+    var content_type: []const u8 = "";
+    var download_name: []const u8 = "";
+    var headers: ResponseHeaders = .{};
+    if (c.lua_istable(L, 3)) {
+        content_type = optionalStringField(L, 3, "content_type") orelse "";
+        download_name = optionalStringField(L, 3, "download_name") orelse "";
+        headers = headersField(L, 3) catch |err| return luaError(L, "send_file: invalid headers: {s}", .{@errorName(err)});
+    }
+    cur.vt.send_file(cur.ctx, path, content_type, download_name, headers.slice()) catch |err| switch (err) {
+        // Nothing was sent: the handler answers (e.g. 404).
+        error.FileNotFound, error.NotAFile, error.IsDir => return pushClosed(L, "not found"),
+        error.ClientDisconnected => {
+            lua_vtable.markResponded();
+            return pushClosed(L, "closed");
+        },
+        else => return luaError(L, "send_file failed: {s}", .{@errorName(err)}),
+    };
+    lua_vtable.markResponded();
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// ctx:sse([{ keepalive_ms, retry_ms }]) -> event stream
+pub fn l_sse(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse") orelse return c.lua_error(L);
+    var keepalive_ms: u32 = 15_000;
+    var retry_ms: ?u32 = null;
+    if (c.lua_istable(L, 2)) {
+        keepalive_ms = optionalU32Field(L, 2, "keepalive_ms") orelse keepalive_ms;
+        retry_ms = optionalU32Field(L, 2, "retry_ms");
+    }
+    cur.vt.sse_begin(cur.ctx, keepalive_ms, retry_ms) catch |err| {
+        if (err == error.ClientDisconnected) {
+            lua_vtable.markResponded();
+            return pushClosed(L, "closed");
+        }
+        return luaError(L, "sse failed: {s}", .{@errorName(err)});
+    };
+    lua_vtable.markResponded();
+    c.lua_newtable(L);
+    pushMethod(L, "send", l_sse_send);
+    pushMethod(L, "comment", l_sse_comment);
+    pushMethod(L, "subscribe", l_sse_subscribe);
+    pushMethod(L, "unsubscribe", l_sse_unsubscribe);
+    pushMethod(L, "next", l_sse_next);
+    pushMethod(L, "closed", l_sse_closed);
+    return 1;
+}
+
+/// sse:send(data[, { event, id, retry }]) -> true | false, "closed"
+pub fn l_sse_send(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse:send") orelse return c.lua_error(L);
+    const data = luaString(L, 2) orelse return luaError(L, "sse:send: expected a string", .{});
+    var event: []const u8 = "";
+    var id: []const u8 = "";
+    var retry: ?u32 = null;
+    if (c.lua_istable(L, 3)) {
+        event = optionalStringField(L, 3, "event") orelse "";
+        id = optionalStringField(L, 3, "id") orelse "";
+        retry = optionalU32Field(L, 3, "retry");
+    }
+    cur.vt.sse_send(cur.ctx, data, event, id, retry) catch |err| {
+        if (err == error.ClientDisconnected) return pushClosed(L, "closed");
+        return luaError(L, "sse:send failed: {s}", .{@errorName(err)});
+    };
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// sse:comment([text]) -> true | false, "closed"
+pub fn l_sse_comment(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse:comment") orelse return c.lua_error(L);
+    cur.vt.sse_comment(cur.ctx, luaString(L, 2) orelse "") catch |err| {
+        if (err == error.ClientDisconnected) return pushClosed(L, "closed");
+        return luaError(L, "sse:comment failed: {s}", .{@errorName(err)});
+    };
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
+pub fn l_sse_subscribe(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse:subscribe") orelse return c.lua_error(L);
+    const topic = luaString(L, 2) orelse return luaError(L, "sse:subscribe: expected a topic string", .{});
+    cur.vt.sse_subscribe(cur.ctx, topic) catch |err| return luaError(L, "sse:subscribe failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+pub fn l_sse_unsubscribe(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse:unsubscribe") orelse return c.lua_error(L);
+    const topic = luaString(L, 2) orelse return luaError(L, "sse:unsubscribe: expected a topic string", .{});
+    cur.vt.sse_unsubscribe(cur.ctx, topic) catch |err| return luaError(L, "sse:unsubscribe failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+/// sse:next([timeout_ms]) -> data, topic, kind
+///   | nil, "timeout" | nil, "closed" | nil, "lagging"
+pub fn l_sse_next(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse:next") orelse return c.lua_error(L);
+    const timeout: ?u32 = if (c.lua_isnumber(L, 2) != 0) @intCast(@max(0, @min(std.math.maxInt(u32), c.lua_tointegerx(L, 2, null)))) else null;
+    const message = cur.vt.sse_next(cur.ctx, timeout) catch |err| switch (err) {
+        error.ClientDisconnected => {
+            c.lua_pushnil(L);
+            _ = c.lua_pushstring(L, "closed");
+            return 2;
+        },
+        error.SubscriberLagging => {
+            c.lua_pushnil(L);
+            _ = c.lua_pushstring(L, "lagging");
+            return 2;
+        },
+        else => return luaError(L, "sse:next failed: {s}", .{@errorName(err)}),
+    };
+    if (message) |m| {
+        _ = c.lua_pushlstring(L, m.data.ptr, m.data.len);
+        _ = c.lua_pushlstring(L, m.topic.ptr, m.topic.len);
+        _ = c.lua_pushstring(L, if (m.binary) "binary" else "text");
+        return 3;
+    }
+    c.lua_pushnil(L);
+    _ = c.lua_pushstring(L, "timeout");
+    return 2;
+}
+
+/// sse:closed() -> boolean
+pub fn l_sse_closed(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "sse:closed") orelse return c.lua_error(L);
+    c.lua_pushboolean(L, @intFromBool(cur.vt.sse_closed(cur.ctx)));
+    return 1;
+}
