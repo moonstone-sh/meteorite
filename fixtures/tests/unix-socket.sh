@@ -26,6 +26,7 @@ build() { # entry name strategy
 }
 
 start() { # binary log
+  LOG="$2"
   UNIX_FIXTURE_PORT="$PORT" UNIX_FIXTURE_SOCKET="$SOCK" "$OUT/$1" >"$OUT/$2" 2>&1 &
   SERVER_PID=$!
   register_pid "$SERVER_PID"
@@ -38,9 +39,16 @@ start() { # binary log
   exit 1
 }
 
+# Graceful shutdown must exit 0 (a listen config freed wrongly panics here).
 stop() {
   kill "$SERVER_PID" 2>/dev/null || true
-  wait "$SERVER_PID" 2>/dev/null || true
+  local status=0
+  wait "$SERVER_PID" 2>/dev/null || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    echo "FAIL server exited $status on SIGTERM" >&2
+    tail -20 "$OUT/$LOG" >&2
+    exit 1
+  fi
 }
 
 fail() {
@@ -91,5 +99,20 @@ if curl -fsS --max-time 2 "http://127.0.0.1:18436/health" >/dev/null 2>&1; then 
 grep -q "Listening: http" "$OUT/only.log" && fail "tcp = false printed a TCP listener"
 echo "ok   tcp = false listens only on the socket"
 stop
+
+echo "== no unix_socket: clean shutdown"
+zig build \
+  -Dgraph-input=fixtures/apps/capacity-service/src/main.lua \
+  -Dgraph-output=.meteorite/graph/unix-plain \
+  -Dmode=hybrid "${target_args[@]}" \
+  -Dfast-http-strategy=event_loop -Dfast-http-workers=4 \
+  -- "$OUT/plain" >"$OUT/build-plain.log" 2>&1 || { cat "$OUT/build-plain.log" >&2; exit 1; }
+CAPACITY_FIXTURE_PORT=$((PORT + 20)) "$OUT/plain" >"$OUT/plain.log" 2>&1 &
+SERVER_PID=$!
+LOG=plain.log
+register_pid "$SERVER_PID"
+for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$((PORT + 20))/health" >/dev/null 2>&1 && break; sleep 0.1; done
+stop
+echo "ok   a TCP-only app exits 0 on SIGTERM"
 
 echo "PASS: unix socket"

@@ -24,7 +24,9 @@ pub const ListenConfig = struct {
     /// (`unix_socket = { path, path_env, mode }`, docs/unix-socket.md).
     unix_path: []const u8 = "",
     unix_path_env: []const u8 = "",
-    unix_mode: []const u8 = "0600",
+    /// Empty: "0600". (Every default here must be empty: std.zon.parse.free
+    /// frees whatever the field holds, and a literal cannot be freed.)
+    unix_mode: []const u8 = "",
 };
 
 pub const BackendContract = struct {
@@ -95,7 +97,7 @@ pub fn compile(comptime spec: anytype) type {
             var server = if (@hasField(backend.ListenConfig, "path"))
                 try backend.listen(.{ .path = build_info.unix_socket_path, .mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io })
             else if (@hasField(backend.ListenConfig, "unix_path"))
-                backend.listen(.{ .host = config.host, .port = config.port, .tcp = config.tcp, .unix_path = config.unix_path, .unix_mode = config.unix_mode, .io = io }) catch |err| {
+                backend.listen(.{ .host = config.host, .port = config.port, .tcp = config.tcp, .unix_path = config.unix_path, .unix_mode = if (config.unix_mode.len == 0) "0600" else config.unix_mode, .io = io }) catch |err| {
                     if (config.unix_path.len > 0) std.debug.print("meteorite: cannot listen on {s}: {s}\n", .{ config.unix_path, @errorName(err) });
                     return err;
                 }
