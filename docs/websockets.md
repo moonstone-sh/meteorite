@@ -149,8 +149,11 @@ big). Requests that are not valid upgrades get `400`, or `426` with
 
 ## Backends and concurrency
 
-A connection holds one thread for its lifetime.
-
+- `fast_http`, `event_loop` strategy: sessions are parked between messages
+  and hold no thread; thousands of connections on a fixed set of threads,
+  limited by `max_connections`. Published messages are queued per session and
+  written by a worker; a subscriber 256 messages or 4 MiB behind is
+  disconnected. See `docs/event-loop.md`.
 - `fast_http`, `threaded_probe` strategy (default): a thread per connection.
   Fine for hundreds of connections.
 - `fast_http`, `pool` strategy: sessions run on pool workers; at least one
@@ -159,8 +162,6 @@ A connection holds one thread for its lifetime.
   accordingly.
 - `std_http` and the Unix-socket backends serve one connection at a time, so
   WebSocket routes are a build error there.
-
-An event-loop strategy for many idle connections is planned.
 
 ## Testing
 

@@ -2,7 +2,7 @@ manifest_version = 2
 
 [package]
 name = "moonstone/meteorite"
-version = "0.6.0"
+version = "0.7.1"
 kind = "bin"
 description = "Moonstone-zig service compiler prototype"
 
@@ -18,7 +18,7 @@ url = "https://github.com/moonstone-sh/meteorite"
 [scripts]
 test-hygiene = "bash tests/repository-hygiene.sh"
 # Inline Zig unit tests of files that need no build.zig modules.
-test-zig-units = "for f in zig/backends/protocol.zig zig/backends/peer_addr.zig zig/server/dev_events.zig zig/server/context_request.zig zig/server/websocket.zig zig/server/ws_hub.zig zig/server/ws_session.zig zig/server/sse.zig zig/server/stream_response.zig zig/server/multipart.zig; do zig test \"$f\" || exit 1; done"
+test-zig-units = "for f in zig/backends/protocol.zig zig/backends/peer_addr.zig zig/server/dev_events.zig zig/server/context_request.zig zig/server/websocket.zig zig/server/ws_hub.zig zig/server/ws_session.zig zig/server/sse.zig zig/server/stream_response.zig zig/server/multipart.zig zig/server/stream_watch.zig zig/server/event_poller.zig; do zig test \"$f\" || exit 1; done"
 test-release-gate = "bash tests/release-gate.sh"
 test-basic-service-http = "bash fixtures/tests/basic-service-http.sh"
 bench-lua-bridge = "bash bench/run.sh --mode=lua-bridge \"$@\""
@@ -37,6 +37,7 @@ test-web-standards = "bash fixtures/tests/web-standards.sh"
 test-websocket = "bash fixtures/tests/websocket.sh"
 test-streaming = "bash fixtures/tests/streaming.sh"
 test-multipart = "bash fixtures/tests/multipart.sh"
+test-capacity = "bash fixtures/tests/capacity.sh"
 test-registry-export = "bash tests/registry-export.sh"
 test-basic-service-contracts = "bash fixtures/tests/basic-service-contracts.sh"
 test-cross-target = "bash fixtures/tests/cross-target.sh"

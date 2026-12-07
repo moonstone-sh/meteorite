@@ -19,7 +19,10 @@ default.
   so a slow client slows its producer down; nothing piles up in memory.
 - **Disconnects.** Once the client has gone away, writes return
   `false, "closed"` in Lua (`error.ClientDisconnected` in Zig). Stop
-  producing when you see it. The connection is then closed.
+  producing when you see it. The connection is then closed. A write that
+  is blocked on a client that stopped reading and then hung up fails within
+  about half a second (POSIX): a watchdog shuts the socket down, instead of
+  waiting for TCP's zero-window probes, which can be minutes apart.
 - **The stream ends with the handler.** If the handler returns without
   closing it, Meteorite ends it (terminating chunk, SSE unsubscribed), and
   the handler's return value is ignored.
@@ -142,6 +145,7 @@ pub fn events(ctx: anytype) !void {
 | --- | --- | --- |
 | `fast_http` (`threaded_probe`, default) | yes | yes; one thread per stream |
 | `fast_http` (`pool`) | yes | yes; long-lived streams share the pool's `workers - 1` cap with WebSockets (`503` past it) |
+| `fast_http` (`event_loop`) | yes | yes; a stream keeps its worker, under the same `workers - 1` cap (WebSockets do not count: they are parked) |
 | `std_http`, `ipc_unixsocket_http` | yes | no: they serve one connection at a time (`error.SseNeedsConcurrentBackend`) |
 | `ipc_unixsocket` | no (`StreamingUnsupported`) | no |
 

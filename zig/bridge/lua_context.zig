@@ -49,32 +49,49 @@ const l_shared_counter = lua_bindings.l_shared_counter;
 const l_worker_counter = lua_bindings.l_worker_counter;
 const pushMethod = lua_bindings.pushMethod;
 
+/// Pushes what a context helper chunk returns, compiled once per Lua state and
+/// kept in its registry: compiling them for every request cost far more than
+/// the handlers (a cached-runtime inline route ran ~400 µs per request instead
+/// of a few). The chunks keep only constant tables in their upvalues, so
+/// sharing the result across requests on one state is safe. Returns false
+/// (nothing pushed) if the chunk fails.
+fn pushHelper(L: *c.lua_State, comptime name: []const u8, comptime source: [:0]const u8) bool {
+    const key = "meteorite.ctx_helper." ++ name;
+    // lua_getfield returns the type from Lua 5.3 on, nothing in LuaJIT.
+    _ = c.lua_getfield(L, c.LUA_REGISTRYINDEX, key);
+    if (c.lua_type(L, -1) != c.LUA_TNIL) return true;
+    c.lua_pop(L, 1);
+    if (c.luaL_loadstring(L, source.ptr) != LUA_OK) {
+        c.lua_pop(L, 1);
+        return false;
+    }
+    if (pcall(L, 0, 1, 0) != LUA_OK) {
+        c.lua_pop(L, 1);
+        return false;
+    }
+    c.lua_pushvalue(L, -1);
+    c.lua_setfield(L, c.LUA_REGISTRYINDEX, key);
+    return true;
+}
+
 fn pushJsonBodyMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.json_body_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "json_body") else c.lua_pop(L, 1);
+    if (pushHelper(L, "json_body_helper", context_helpers.json_body_helper)) c.lua_setfield(L, -2, "json_body");
 }
 
 fn pushFormBodyMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.form_body_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "form_body") else c.lua_pop(L, 1);
+    if (pushHelper(L, "form_body_helper", context_helpers.form_body_helper)) c.lua_setfield(L, -2, "form_body");
 }
 
 fn pushSecureHeadersMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.secure_headers_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "secure_headers") else c.lua_pop(L, 1);
+    if (pushHelper(L, "secure_headers_helper", context_helpers.secure_headers_helper)) c.lua_setfield(L, -2, "secure_headers");
 }
 
 fn pushCorsHeadersMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.cors_headers_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "cors_headers") else c.lua_pop(L, 1);
+    if (pushHelper(L, "cors_headers_helper", context_helpers.cors_headers_helper)) c.lua_setfield(L, -2, "cors_headers");
 }
 
 fn pushServerTimingMethods(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.server_timing_helper.ptr);
-    if (pcall(L, 0, 1, 0) != LUA_OK) {
-        c.lua_pop(L, 1);
-        return;
-    }
+    if (!pushHelper(L, "server_timing_helper", context_helpers.server_timing_helper)) return;
     _ = c.lua_getfield(L, -1, "headers");
     c.lua_setfield(L, -3, "server_timing");
     _ = c.lua_getfield(L, -1, "stage");
@@ -83,26 +100,19 @@ fn pushServerTimingMethods(L: *c.lua_State) void {
 }
 
 fn pushConstantTimeEqualMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.constant_time_equal_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "constant_time_equal") else c.lua_pop(L, 1);
+    if (pushHelper(L, "constant_time_equal_helper", context_helpers.constant_time_equal_helper)) c.lua_setfield(L, -2, "constant_time_equal");
 }
 
 fn pushBasicAuthMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.basic_auth_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "basic_auth") else c.lua_pop(L, 1);
+    if (pushHelper(L, "basic_auth_helper", context_helpers.basic_auth_helper)) c.lua_setfield(L, -2, "basic_auth");
 }
 
 fn pushBearerTokenMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.bearer_token_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "bearer_token") else c.lua_pop(L, 1);
+    if (pushHelper(L, "bearer_token_helper", context_helpers.bearer_token_helper)) c.lua_setfield(L, -2, "bearer_token");
 }
 
 fn pushSafeHeaderMethods(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.safe_header_helper.ptr);
-    if (pcall(L, 0, 1, 0) != LUA_OK) {
-        c.lua_pop(L, 1);
-        return;
-    }
+    if (!pushHelper(L, "safe_header_helper", context_helpers.safe_header_helper)) return;
     _ = c.lua_getfield(L, -1, "one");
     c.lua_setfield(L, -3, "safe_header");
     _ = c.lua_getfield(L, -1, "many");
@@ -111,9 +121,11 @@ fn pushSafeHeaderMethods(L: *c.lua_State) void {
 }
 
 fn pushLogMethod(L: *c.lua_State) void {
-    _ = c.luaL_loadstring(L, context_helpers.log_helper.ptr);
-    if (pcall(L, 0, 1, 0) == LUA_OK) c.lua_setfield(L, -2, "log") else c.lua_pop(L, 1);
+    if (pushHelper(L, "log_helper", context_helpers.log_helper)) c.lua_setfield(L, -2, "log");
 }
+
+/// Fields a request context table gets (methods, params, query, ws, state, scope).
+const context_fields = 64;
 
 fn pushCoreContextMethods(L: *c.lua_State) void {
     pushMethod(L, "text", l_text);
@@ -278,7 +290,8 @@ fn pushQueryTable(L: *c.lua_State, ctx: anytype, vtable: *const VTable) void {
 
 pub fn pushFullRequestTable(comptime handler: anytype, L: *c.lua_State, ctx: anytype, vtable: *const VTable) c_int {
     _ = handler;
-    c.lua_newtable(L);
+    // Sized for the methods and tables below, so it never rehashes.
+    c.lua_createtable(L, 0, context_fields);
     pushCoreContextMethods(L);
 
     pushParamsTable(L, ctx, vtable);
@@ -311,7 +324,8 @@ pub fn pushFullRequestTable(comptime handler: anytype, L: *c.lua_State, ctx: any
 /// method, so both documented access styles work.
 fn pushLazyContextTable(comptime handler: anytype, L: *c.lua_State, ctx: anytype, vtable: *const VTable) c_int {
     _ = handler;
-    c.lua_newtable(L);
+    // Sized for the methods and tables below, so it never rehashes.
+    c.lua_createtable(L, 0, context_fields);
     pushCoreContextMethods(L);
     pushParamsTable(L, ctx, vtable);
     pushQueryTable(L, ctx, vtable);

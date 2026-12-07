@@ -43,6 +43,12 @@ cargo install oha
 
 ## Run Benchmarks
 
+Connection strategies (`threaded_probe`, `pool`, `event_loop`) are compared by
+`bench/strategies.sh [--duration SECONDS] [--workers N]` on
+`fixtures/apps/capacity-service`: 64 and 1000 keep-alive clients, and 64
+clients while 4000 idle connections are held. It writes
+`bench/results/strategies-*/summary.md`; see `docs/event-loop.md`.
+
 From the Meteorite project root:
 
 ```bash

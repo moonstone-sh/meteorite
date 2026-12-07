@@ -40,7 +40,7 @@ stop_server() {
   wait "$SERVER_PID" 2>/dev/null || true
 }
 
-for variant in "threaded" "pool -Dfast-http-strategy=pool -Dfast-http-workers=8"; do
+for variant in "threaded" "pool -Dfast-http-strategy=pool -Dfast-http-workers=8" "event_loop -Dfast-http-strategy=event_loop -Dfast-http-workers=8"; do
   read -r name flags <<<"$variant"
   echo "== streaming: $name"
   # shellcheck disable=SC2086

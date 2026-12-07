@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         .lua_root = b.option([]const u8, "lua-root", "Lua runtime root with include/ and lib/") orelse ".moonstone/env/libexec/lua",
         .hybrid_profile = b.option([]const u8, "hybrid-profile", "Hybrid profile") orelse "default",
         .backend = b.option([]const u8, "backend", "Meteorite backend: ipc_unixsocket, ipc_unixsocket_http, std_http, or fast_http") orelse "fast_http",
-        .fast_http_strategy = b.option([]const u8, "fast-http-strategy", "fast_http strategy: threaded_probe or pool") orelse "threaded_probe",
+        .fast_http_strategy = b.option([]const u8, "fast-http-strategy", "fast_http strategy: threaded_probe, pool or event_loop") orelse "threaded_probe",
         .fast_http_workers = b.option(u16, "fast-http-workers", "fast_http pool worker count; 0 means CPU count") orelse 0,
         .fast_http_queue = b.option(u16, "fast-http-queue", "fast_http pool queue limit") orelse 1024,
         .benchmark_instrumentation = b.option(bool, "benchmark-instrumentation", "Enable fixture benchmark counters and metadata") orelse false,

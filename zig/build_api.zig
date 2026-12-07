@@ -152,8 +152,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
     if (!std.mem.eql(u8, backend, "ipc_unixsocket") and !std.mem.eql(u8, backend, "ipc_unixsocket_http") and !std.mem.eql(u8, backend, "std_http") and !std.mem.eql(u8, backend, "fast_http")) {
         std.debug.panic("unsupported -Dbackend={s}; expected ipc_unixsocket, ipc_unixsocket_http, std_http, or fast_http", .{backend});
     }
-    if (!std.mem.eql(u8, fast_http_strategy, "threaded_probe") and !std.mem.eql(u8, fast_http_strategy, "pool")) {
-        std.debug.panic("unsupported -Dfast-http-strategy={s}; expected threaded_probe or pool", .{fast_http_strategy});
+    if (!std.mem.eql(u8, fast_http_strategy, "threaded_probe") and !std.mem.eql(u8, fast_http_strategy, "pool") and !std.mem.eql(u8, fast_http_strategy, "event_loop")) {
+        std.debug.panic("unsupported -Dfast-http-strategy={s}; expected threaded_probe, pool or event_loop", .{fast_http_strategy});
     }
     if (!std.mem.eql(u8, router_dispatch, "method_buckets") and !std.mem.eql(u8, router_dispatch, "static_fast_path") and !std.mem.eql(u8, router_dispatch, "param_matchers") and !std.mem.eql(u8, router_dispatch, "legacy_scan")) {
         std.debug.panic("unsupported -Drouter-dispatch={s}; expected method_buckets, static_fast_path, param_matchers, or legacy_scan", .{router_dispatch});
