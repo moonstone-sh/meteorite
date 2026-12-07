@@ -28,8 +28,8 @@ app:ws("/rooms/:room", {
 
 `app:websocket` is an alias. The route is declared as `GET`, so path
 patterns, scope plugins and route auth run before the upgrade; a request
-that fails them gets the normal HTTP answer. Route pipelines are not
-supported on WebSocket routes yet (build error).
+that fails them gets the normal HTTP answer. Handlers can be Lua or Zig
+(below), and routes can declare a pipeline.
 
 The handler is called for three events:
 
@@ -47,6 +47,58 @@ If a `message` handler returns a response (`return ctx:text(200, "...")`),
 its body is sent back as a text message, or binary when the content type is
 `application/octet-stream`. A handler error closes the connection with
 `1011`.
+
+## Zig handlers
+
+Name a Zig handler as for any route; its typed context gains `ws()`:
+
+```lua
+app:ws("/zig", "handlers.room")
+```
+
+```zig
+pub fn room(ctx: anytype) !void {
+    const ws = ctx.ws();
+    const event = ws.event(); // .kind (.open/.message/.close), .data, .message_kind, .close_code, .close_reason
+    switch (event.kind) {
+        .open => try ws.subscribe("room"),
+        .message => _ = try ctx.publish("room", event.message_kind, event.data),
+        .close => {},
+    }
+}
+```
+
+`WebSocket` offers `event`, `id`, `send(kind, data)`, `sendText(data)`,
+`close(code, reason)`, `subscribe`, `unsubscribe`, `get` and `set`, the same
+operations as the Lua API. `ctx.publish(topic, kind, data)` exists on every
+route's typed context. Returning a staged response (`ctx.text(...)`) from a
+message event sends its body as the reply.
+
+## Pipelines
+
+The canonical table form takes a pipeline, like `app:get`:
+
+```lua
+app:ws({
+  route = "/guarded",
+  websocket = { max_message_bytes = 4096 },
+  pipeline = function(ctx)
+    ctx:hook("pre_handler", { id = "guard", strat = "zig", symbol = "ws_guard_hook" })
+    ctx:handle({ id = "handle", strat = "zig", symbol = "ws_guarded_handle" })
+    ctx:hook("post_handler", { id = "after", strat = "zig", symbol = "ws_after_hook" })
+  end,
+})
+```
+
+The pipeline runs once per event (open, each message, close), stages in
+declaration order, all with the event in context. Zig transform and hook
+stages receive the raw context: `ctx.ws_event` (kind, data, message_kind,
+close_code, close_reason) and `wsSend`, `wsClose`, `wsSubscribe`,
+`wsUnsubscribe`, `wsGet`, `wsSet`, `wsId`, `publish`. A stage that closes the
+connection ends the pipeline for that event, so a pre-handler hook can
+reject a message before the handler sees it. A failing stage is logged with
+its id and closes the connection with `1011`. Gating the upgrade itself is
+the job of scope plugins and route auth, which run before it.
 
 ## `ctx.ws`
 

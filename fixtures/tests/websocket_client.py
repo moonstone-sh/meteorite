@@ -234,6 +234,50 @@ def main():
     check(quiet.closed(wait=3.0), "a silent peer is dropped after the idle timeout")
     quiet.close()
 
+    # Zig handler through the typed route context.
+    z = Client(port, "/zig")
+    check(z.recv_data() == (0x1, b"zig:open"), "zig handler: open event")
+    z.send("a")
+    z.send("b")
+    check(z.recv_data() == (0x1, b"zig:a:1") and z.recv_data() == (0x1, b"zig:b:2"), "zig handler: echo with per-connection state")
+    z.send(b"\x01\x02", opcode=0x2)
+    check(z.recv_data() == (0x2, b"zig:\x01\x02:3"), "zig handler: binary kind kept")
+    z.send("reply")
+    check(z.recv_data() == (0x1, b"zig:replied"), "zig handler: staged response is the reply")
+    z2 = Client(port, "/zig")
+    z2.recv_data()
+    time.sleep(0.1)
+    z2.send("shout")
+    check(z.recv_data() == (0x1, b"zig:shout"), "zig handler: publish reaches the other subscriber")
+    z2.close()
+    z.send("bye")
+    op, data = z.recv_data()
+    check(op == 0x8 and close_code(data) == 4001, "zig handler: close with code")
+    z.close()
+
+    # Pipelines: Zig pre-handler hook, Zig handle stage, post-handler hook.
+    g = Client(port, "/guarded")
+    check(g.status == 101, "pipeline route upgrades")
+    g.send("one")
+    check(g.recv_data() == (0x1, b"guarded:one:1"), "pipeline: hook runs before the handle stage")
+    g.send("ping-after")
+    check(g.recv_data() == (0x1, b"guarded:ping-after:2") and g.recv_data() == (0x1, b"after-hook"),
+          "pipeline: post-handler hook runs after it")
+    g.send("forbidden thing")
+    op, data = g.recv_data()
+    check(op == 0x8 and close_code(data) == 4003, "pipeline: a hook closing the connection stops the pipeline")
+    g.sock.settimeout(0.5)
+    try:
+        extra = g.recv()
+    except (socket.timeout, ConnectionError):
+        extra = None
+    check(extra is None, "pipeline: no handler reply after the hook closed")
+    g.close()
+    lp = Client(port, "/lua-pipeline")
+    lp.send("x")
+    check(lp.recv_data() == (0x1, b"lua:x:1"), "pipeline: Zig hook around a Lua handle stage")
+    lp.close()
+
     # Abrupt disconnect: the server keeps serving.
     gone = Client(port, "/echo")
     gone.sock.close()

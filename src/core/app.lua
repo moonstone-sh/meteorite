@@ -250,8 +250,20 @@ end
 ---@param handler? MeteoriteHandler
 ---@return table
 function App:ws(path, options, handler)
+  -- Canonical form: app:ws({ route = "/path", pipeline = ..., websocket = {...} }).
+  if type(path) == "table" and path.route ~= nil then
+    local copy = {}
+    for key, value in pairs(path) do
+      if key ~= "websocket" then copy[key] = value end
+    end
+    local spec = websocket_spec(path.websocket)
+    local declaration = add_route(self, "GET", copy)
+    declaration.websocket = spec
+    declaration.source_form = "websocket"
+    return declaration
+  end
   if type(path) ~= "string" then
-    error("app:ws(path, options?, handler) takes a path string", 2)
+    error("app:ws(path, options?, handler) takes a path string or a { route = ... } table", 2)
   end
   if handler == nil then
     handler = options

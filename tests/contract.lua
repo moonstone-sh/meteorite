@@ -403,6 +403,28 @@ test "websocket routes declare a GET route with explicit limits" (function()
   test.assert_eq(defaults.idle_timeout_ms, 60000, "default idle timeout")
 end)
 
+test "websocket routes accept the canonical pipeline form" (function()
+  local app = m.app({ name = "websocket-pipeline" })
+  app:ws({
+    route = "/guarded",
+    websocket = { max_message_bytes = 2048 },
+    pipeline = function(ctx)
+      ctx:hook("pre_handler", { id = "guard", strat = "zig", symbol = "ws_guard_hook" })
+      ctx:handle({ id = "handle", strat = "zig", symbol = "ws_guarded_handle" })
+    end,
+  })
+  local graph = app:normalize({ mode = "dev" })
+  local ws = graph.routes[1]
+  test.assert_eq(ws.method, "GET", "canonical websocket route is GET")
+  test.assert_eq(ws.websocket.enabled, true, "websocket enabled")
+  test.assert_eq(ws.websocket.max_message_bytes, 2048, "limits kept")
+  test.assert_eq(#ws.pipeline, 2, "pipeline stages kept")
+  test.assert_eq(ws.source_form, "websocket", "source form recorded")
+  test.assert_error(function()
+    app:ws({ route = "/bad", websocket = { nope = 1 }, pipeline = function(ctx) ctx:handle({ id = "h", strat = "zig", symbol = "x" }) end })
+  end, "unknown websocket option: nope", "canonical form validates options")
+end)
+
 test "websocket options are validated" (function()
   local app = m.app({ name = "websocket-bad" })
   test.assert_error(function()

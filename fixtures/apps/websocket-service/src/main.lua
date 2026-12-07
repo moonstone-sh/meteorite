@@ -53,4 +53,30 @@ app:ws("/heartbeat", { websocket = { ping_interval_ms = 200, idle_timeout_ms = 7
   if ctx.ws.event == "message" then ctx.ws:send(ctx.ws.data) end
 end)
 
+-- Zig handler through the typed route context (zig/handlers.zig).
+app:ws("/zig", "handlers.ws_zig_echo")
+
+-- Pipeline: a Zig pre-handler hook guards and counts, a Zig handle stage
+-- replies, a post-handler hook runs after it.
+app:ws({
+  route = "/guarded",
+  websocket = { max_message_bytes = 4096 },
+  pipeline = function(ctx)
+    ctx:hook("pre_handler", { id = "ws_guard", strat = "zig", symbol = "ws_guard_hook", may_short_circuit = true })
+    ctx:handle({ id = "ws_guarded_handle", strat = "zig", symbol = "ws_guarded_handle" })
+    ctx:hook("post_handler", { id = "ws_after", strat = "zig", symbol = "ws_after_hook", may_short_circuit = false })
+  end,
+})
+
+-- Pipeline around a Lua handle stage.
+app:ws({
+  route = "/lua-pipeline",
+  pipeline = function(ctx)
+    ctx:hook("pre_handler", { id = "ws_guard_lua", strat = "zig", symbol = "ws_guard_hook", may_short_circuit = true })
+    ctx:handle(function(c)
+      if c.ws.event == "message" then c.ws:send("lua:" .. c.ws.data .. ":" .. tostring(c.ws:get("seen"))) end
+    end)
+  end,
+})
+
 return app

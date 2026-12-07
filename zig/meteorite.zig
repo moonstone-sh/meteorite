@@ -459,6 +459,38 @@ pub fn compile(comptime spec: anytype) type {
             return backend.respondText(request, 400, "bad websocket upgrade request");
         }
 
+        /// Runs a WebSocket route's pipeline for one event, in declaration order,
+        /// as executeRouteBody does for HTTP. A failing stage is logged and its
+        /// error returned: the session closes with 1011 (no HTTP 500 on a socket).
+        fn runWebSocketPipeline(comptime route: graph.Route, ctx: *Context) !void {
+            inline for (route.pipeline) |stage| {
+                runWebSocketStage(route, stage, ctx) catch |err| {
+                    std.debug.print("pipeline stage error route_id={s} route={s} stage_id={s} kind={s} strat={s} event={s} error={s}\n", .{
+                        route.id, route.raw_path, stage.id, @tagName(stage.kind), @tagName(stage.strat), @tagName(ctx.ws_event.kind), @errorName(err),
+                    });
+                    return err;
+                };
+                // A stage that closed the connection (a hook rejecting a message)
+                // ends the pipeline for this event.
+                if (ctx.ws.?.close_sent) return;
+            }
+        }
+
+        fn runWebSocketStage(comptime route: graph.Route, comptime stage: graph.PipelineStage, ctx: *Context) !void {
+            switch (stage.strat) {
+                .inline_lua, .lua => if (stage.kind == .handle) switch (route.handler) {
+                    .inline_lua => |handler| try callLuaHandler(route, handler, ctx),
+                    .lua_file => |handler| try callLuaHandler(route, handler, ctx),
+                    else => {},
+                },
+                .zig => switch (stage.kind) {
+                    .handle => try graph.bindings.callRoute(route.id, ctx),
+                    .transform, .hook => try graph.bindings.callHandlerBySymbol(stage.symbol, ctx),
+                },
+                .rust => {},
+            }
+        }
+
         /// Upgrades the connection and serves it on this thread until it closes.
         fn serveWebSocket(comptime route: graph.Route, io: Io, request: *backend.Request, captures: Captures) !void {
             comptime {
@@ -473,7 +505,6 @@ pub fn compile(comptime spec: anytype) type {
                     .inline_lua, .lua_file, .zig_symbol, .zig_file => {},
                     else => @compileError("WebSocket route " ++ route.raw_path ++ " needs a Lua or Zig handler"),
                 }
-                if (route.pipeline.len > 0) @compileError("WebSocket route " ++ route.raw_path ++ " cannot use a pipeline yet");
             }
             const key = websocket.validateUpgrade(.{
                 .is_get = backend.method(request) == .GET,
@@ -532,7 +563,9 @@ pub fn compile(comptime spec: anytype) type {
                         // A handler's ordinary response is the reply to a message.
                         .response_committed = false,
                     };
-                    switch (route.handler) {
+                    if (comptime route.pipeline.len > 0) {
+                        try runWebSocketPipeline(route, &ctx);
+                    } else switch (route.handler) {
                         .zig_symbol, .zig_file => try graph.bindings.callRoute(route.id, &ctx),
                         .inline_lua => |handler| try callLuaHandler(route, handler, &ctx),
                         .lua_file => |handler| try callLuaHandler(route, handler, &ctx),

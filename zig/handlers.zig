@@ -359,3 +359,58 @@ pub fn token(ctx: anytype) !void {
     const value = ctx.param("token") orelse "missing";
     try ctx.text(200, value);
 }
+
+// --- WebSocket fixtures (fixtures/apps/websocket-service) ----------------
+
+/// Typed Zig WebSocket handler: echoes with a per-connection counter.
+pub fn ws_zig_echo(ctx: anytype) !void {
+    const ws = ctx.ws();
+    const event = ws.event();
+    switch (event.kind) {
+        .open => {
+            try ws.subscribe("zig-room");
+            try ws.sendText("zig:open");
+        },
+        .message => {
+            if (std.mem.eql(u8, event.data, "reply")) return ctx.text(200, "zig:replied");
+            if (std.mem.eql(u8, event.data, "bye")) return ws.close(4001, "zig bye");
+            if (std.mem.eql(u8, event.data, "shout")) {
+                _ = try ctx.publish("zig-room", .text, "zig:shout");
+                return;
+            }
+            var buf: [64]u8 = undefined;
+            const n = if (ws.get("n")) |v| (std.fmt.parseInt(u32, v, 10) catch 0) + 1 else 1;
+            try ws.set("n", try std.fmt.bufPrint(&buf, "{d}", .{n}));
+            var out: [256]u8 = undefined;
+            const reply = std.fmt.bufPrint(&out, "zig:{s}:{d}", .{ event.data, n }) catch event.data;
+            try ws.send(event.message_kind, reply);
+        },
+        .close => {},
+    }
+}
+
+/// Pipeline hook (raw context): rejects messages starting with "forbidden"
+/// before the handler runs, and counts the messages that pass.
+pub fn ws_guard_hook(ctx: anytype) !void {
+    if (ctx.ws_event.kind != .message) return;
+    if (std.mem.startsWith(u8, ctx.ws_event.data, "forbidden")) return ctx.wsClose(4003, "forbidden");
+    var buf: [32]u8 = undefined;
+    const seen = if (ctx.wsGet("seen")) |v| (std.fmt.parseInt(u32, v, 10) catch 0) + 1 else 1;
+    try ctx.wsSet("seen", try std.fmt.bufPrint(&buf, "{d}", .{seen}));
+}
+
+/// Pipeline handle stage (typed context).
+pub fn ws_guarded_handle(ctx: anytype) !void {
+    const ws = ctx.ws();
+    const event = ws.event();
+    if (event.kind != .message) return;
+    var out: [256]u8 = undefined;
+    try ws.sendText(try std.fmt.bufPrint(&out, "guarded:{s}:{s}", .{ event.data, ws.get("seen") orelse "?" }));
+}
+
+/// Pipeline post-handler hook: tags the staged reply of a "reply" message.
+pub fn ws_after_hook(ctx: anytype) !void {
+    if (ctx.ws_event.kind == .message and std.mem.eql(u8, ctx.ws_event.data, "ping-after")) {
+        try ctx.wsSend(.text, "after-hook");
+    }
+}
