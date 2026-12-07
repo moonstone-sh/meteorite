@@ -58,23 +58,23 @@ publish reaches every WebSocket, and that sessions still echo. With 10,000
 of each, the server ran on 9 threads and 353 MiB.
 
 `bench/strategies.sh` compares the three strategies (needs `oha`). One run,
-Intel i9-7900X (20 threads), Linux 7.2, release-hybrid, 8 workers for
+Intel i9-7900X (20 threads), Linux 7.2, release-hybrid (Meteorite 0.7.1), 8 workers for
 `pool` and `event_loop`, 10 s per row, client and server on one machine:
 
 | strategy | scenario | req/s | p50 ms | p99 ms | success | threads | RSS MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| threaded_probe | 64 clients, Zig | 96,518 | 0.07 | 4.97 | 100% | 66 | 23 |
-| threaded_probe | 64 clients, Lua | 19,828 | 2.80 | 9.60 | 100% | 66 | 42 |
-| threaded_probe | 1000 clients, Zig | 74,393 | 9.67 | 29.04 | 100% | 762 | 252 |
-| threaded_probe | 64 clients, Zig, 4000 idle held | 106,052 | 0.05 | 6.31 | 100% | 4067 | 1664 |
-| pool | 64 clients, Zig | 183,623 | 0.06 | 0.07 | 100% | 10 | 9 |
-| pool | 64 clients, Lua | 19,770 | 0.39 | 0.62 | 100% | 10 | 15 |
-| pool | 1000 clients, Zig | 131,825 | 0.08 | 0.58 | 62.8% | 10 | 34 |
-| pool | 64 clients, Zig, 4000 idle held | — | — | — | 0% | 10 | 34 |
-| event_loop | 64 clients, Zig | 556,622 | 0.11 | 0.20 | 100% | 12 | 7 |
-| event_loop | 64 clients, Lua | 20,299 | 3.15 | 3.43 | 100% | 12 | 9 |
-| event_loop | 1000 clients, Zig | 546,424 | 1.81 | 2.68 | 100% | 12 | 9 |
-| event_loop | 64 clients, Zig, 4000 idle held | 548,235 | 0.11 | 0.19 | 100% | 13 | 38 |
+| threaded_probe | 64 clients, Zig | 93,859 | 0.42 | 4.07 | 100% | 66 | 23 |
+| threaded_probe | 64 clients, Lua | 95,857 | 0.07 | 6.36 | 100% | 66 | 34 |
+| threaded_probe | 1000 clients, Zig | 76,397 | 9.42 | 28.02 | 100% | 764 | 245 |
+| threaded_probe | 64 clients, Zig, 4000 idle held | 107,461 | 0.05 | 6.04 | 100% | 4067 | 1667 |
+| pool | 64 clients, Zig | 193,341 | 0.05 | 0.06 | 100% | 10 | 11 |
+| pool | 64 clients, Lua | 138,881 | 0.07 | 0.09 | 100% | 10 | 14 |
+| pool | 1000 clients, Zig | 147,598 | 0.07 | 0.62 | 67.0% | 10 | 33 |
+| pool | 64 clients, Zig, 4000 idle held | — | — | — | 0% | 10 | 33 |
+| event_loop | 64 clients, Zig | 548,468 | 0.11 | 0.19 | 100% | 12 | 7 |
+| event_loop | 64 clients, Lua | 351,626 | 0.18 | 0.25 | 100% | 12 | 8 |
+| event_loop | 1000 clients, Zig | 544,463 | 1.83 | 2.64 | 100% | 12 | 8 |
+| event_loop | 64 clients, Zig, 4000 idle held | 545,590 | 0.11 | 0.22 | 100% | 13 | 37 |
 
 Reading it:
 
@@ -87,9 +87,10 @@ Reading it:
   connections are held nothing gets through.
 - `threaded_probe` holds 4000 idle connections with 4000 threads and
   1.6 GiB; `event_loop` with 13 threads and 38 MiB.
-- The Lua rows are bound by the fixture's Lua execution (about 20,000 req/s
-  whatever the strategy; see `docs/benchmarks.md` for the Lua-state
-  settings used in tuned Lua benchmarks), not by the strategy.
+- Inline Lua handlers (per-thread Lua states) reach about 65% of the Zig
+  route under `event_loop`: each request still builds a `ctx` table of
+  about 45 methods. Under `threaded_probe` and `pool` the transport is the
+  limit, and Lua runs close to Zig.
 - `pool` and `event_loop` keep one request arena per worker; `threaded_probe`
   maps one per request, which costs it throughput at high request rates.
 
