@@ -167,6 +167,10 @@ pub fn addService(b: *std.Build, options: Options) Service {
     const lua_state_strategy = if (lua_runtime and std.mem.eql(u8, hybrid_profile, "optimized")) "per_thread_cached_refs" else if (lua_runtime and std.mem.eql(u8, hybrid_profile, "single_owner")) "single_owner_locked" else if (lua_runtime) "per_request_state" else "none";
     const is_native_ipc = std.mem.eql(u8, backend, "ipc_unixsocket");
     const is_unix_transport = is_native_ipc or std.mem.eql(u8, backend, "ipc_unixsocket_http");
+    // The peer credential policy applies to Unix-socket connections: the
+    // native IPC backend and fast_http's Unix listener (ipc_unixsocket_http,
+    // or fast_http with `unix_socket`). std_http never listens on one.
+    const enforces_peer_credentials = !std.mem.eql(u8, backend, "std_http");
 
     const project_graph_input = projectPath(b, project_root, graph_input);
     const project_graph_output = projectPath(b, project_root, graph_output);
@@ -253,7 +257,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
         !is_native_ipc,
         !is_native_ipc,
         is_native_ipc,
-        is_native_ipc,
+        enforces_peer_credentials,
         !is_native_ipc,
         lua_runtime,
         hybrid_profile,

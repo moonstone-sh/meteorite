@@ -38,6 +38,35 @@ pub const Peer = struct {
     pid: ?u32 = null,
 };
 
+/// The peer credential policy of a Unix-socket connection
+/// (-Drequire-peer-credentials, -Dpeer-allow-uid, -Dpeer-allow-gid): the
+/// kernel must have reported the peer, and its uid/gid must match the allowed
+/// ones when set. An allowed value that is not a number lets nobody in.
+pub fn peerAllowed(peer: ?Peer, allow_uid: []const u8, allow_gid: []const u8) bool {
+    const identity = peer orelse return false;
+    if (allow_uid.len > 0) {
+        const allowed = std.fmt.parseInt(u32, allow_uid, 10) catch return false;
+        if (identity.uid != allowed) return false;
+    }
+    if (allow_gid.len > 0) {
+        const allowed = std.fmt.parseInt(u32, allow_gid, 10) catch return false;
+        if (identity.gid != allowed) return false;
+    }
+    return true;
+}
+
+test "peerAllowed needs credentials and matches uid and gid" {
+    const peer: Peer = .{ .uid = 1000, .gid = 100, .pid = 7 };
+    try std.testing.expect(peerAllowed(peer, "", ""));
+    try std.testing.expect(!peerAllowed(null, "", ""));
+    try std.testing.expect(peerAllowed(peer, "1000", ""));
+    try std.testing.expect(peerAllowed(peer, "1000", "100"));
+    try std.testing.expect(!peerAllowed(peer, "0", ""));
+    try std.testing.expect(!peerAllowed(peer, "", "0"));
+    try std.testing.expect(!peerAllowed(peer, "root", ""));
+    try std.testing.expect(!peerAllowed(.{ .uid = null, .gid = 100 }, "1000", ""));
+}
+
 pub const MeteoriteRequest = struct {
     route_key: []const u8 = "",
     message: []const u8 = "",

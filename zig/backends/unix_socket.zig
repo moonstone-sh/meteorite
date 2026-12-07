@@ -176,17 +176,7 @@ pub fn peer(req: *Request) ?proto.Peer {
 }
 
 pub fn peerAuthorized(req: *Request, allow_uid: []const u8, allow_gid: []const u8) bool {
-    if (allow_uid.len == 0 and allow_gid.len == 0) return req.peer != null;
-    const identity = req.peer orelse return false;
-    if (allow_uid.len > 0) {
-        const allowed = std.fmt.parseInt(u32, allow_uid, 10) catch return false;
-        if (identity.uid != allowed) return false;
-    }
-    if (allow_gid.len > 0) {
-        const allowed = std.fmt.parseInt(u32, allow_gid, 10) catch return false;
-        if (identity.gid != allowed) return false;
-    }
-    return true;
+    return proto.peerAllowed(req.peer, allow_uid, allow_gid);
 }
 
 pub fn unauthorizedPeer(req: *Request) void {

@@ -7,7 +7,6 @@ pub const backends = struct {
     pub const std_http = @import("backends/std_http.zig");
     pub const fast_http = @import("backends/fast_http.zig");
     pub const unix_socket = @import("backends/unix_socket.zig");
-    pub const unix_socket_http = @import("backends/unix_socket_http.zig");
 };
 
 pub const ListenConfig = struct {
@@ -96,6 +95,12 @@ pub fn compile(comptime spec: anytype) type {
 
             var server = if (@hasField(backend.ListenConfig, "path"))
                 try backend.listen(.{ .path = build_info.unix_socket_path, .mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io })
+            else if (comptime @hasDecl(backend, "unix_alias") and backend.unix_alias)
+                // ipc_unixsocket_http: only the socket from the build options.
+                backend.listen(.{ .tcp = false, .unix_path = build_info.unix_socket_path, .unix_mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io }) catch |err| {
+                    std.debug.print("meteorite: cannot listen on {s}: {s}\n", .{ build_info.unix_socket_path, @errorName(err) });
+                    return err;
+                }
             else if (@hasField(backend.ListenConfig, "unix_path"))
                 backend.listen(.{ .host = config.host, .port = config.port, .tcp = config.tcp, .unix_path = config.unix_path, .unix_mode = if (config.unix_mode.len == 0) "0600" else config.unix_mode, .io = io }) catch |err| {
                     if (config.unix_path.len > 0) std.debug.print("meteorite: cannot listen on {s}: {s}\n", .{ config.unix_path, @errorName(err) });
@@ -817,7 +822,7 @@ pub fn compile(comptime spec: anytype) type {
         /// length is checked up front (docs/multipart.md).
         fn enforceMultipartLength(request: *backend.Request, comptime route: graph.Route) !bool {
             if (comptime !@hasDecl(backend, "bodyStream")) {
-                @compileError("multipart routes need an HTTP backend (fast_http, std_http or unix_socket_http)");
+                @compileError("multipart routes need an HTTP backend (fast_http, std_http or ipc_unixsocket_http)");
             }
             const length = backend.bodyLength(request) orelse {
                 request.close_after_response = true;

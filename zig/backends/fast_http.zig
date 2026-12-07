@@ -7,7 +7,10 @@ const peer_addr = @import("peer_addr.zig");
 const unix_listen = @import("unix_listen.zig");
 const event_poller = @import("../server/event_poller.zig");
 
-pub const name = "fast_http";
+/// `ipc_unixsocket_http` is fast_http listening only on the Unix socket given
+/// by -Dunix-socket-path / -Dunix-socket-mode (docs/ipc-unix-socket.md).
+pub const unix_alias = std.mem.eql(u8, build_options.backend, "ipc_unixsocket_http");
+pub const name = if (unix_alias) "ipc_unixsocket_http" else "fast_http";
 pub const connection_strategy = "fast_http_" ++ build_options.fast_http_strategy;
 const strategy_is_event_loop = std.mem.eql(u8, build_options.fast_http_strategy, "event_loop");
 /// `event_loop` (docs/event-loop.md) where the OS has epoll or kqueue; elsewhere it runs as `pool`.
@@ -72,6 +75,8 @@ pub const ListenConfig = struct {
     /// Also (or only) listen on this Unix-domain socket (docs/unix-socket.md).
     unix_path: []const u8 = "",
     unix_mode: []const u8 = "0600",
+    /// Replace a stale socket left at `unix_path` (never a live one or another file).
+    unlink_stale: bool = true,
     io: Io,
 };
 
@@ -123,6 +128,8 @@ pub const Request = struct {
     /// Set for connections over the Unix socket (where the platform reports
     /// credentials); null over TCP.
     peer: ?proto.Peer = null,
+    /// Accepted from the Unix socket: the peer credential policy applies.
+    from_unix: bool = false,
 
     pub fn close(self: *Request, io: Io) void {
         if (!self.closed) {
@@ -134,7 +141,7 @@ pub const Request = struct {
 };
 
 pub fn listen(config: ListenConfig) !Server {
-    const unix_options: unix_listen.Options = .{ .path = config.unix_path, .mode = config.unix_mode };
+    const unix_options: unix_listen.Options = .{ .path = config.unix_path, .mode = config.unix_mode, .unlink_stale = config.unlink_stale };
     if (!config.tcp) {
         if (config.unix_path.len == 0) return error.NoListener;
         return .{ .io = config.io, .inner = try unix_listen.listen(config.io, unix_options), .inner_is_unix = true, .unix_path = config.unix_path };
@@ -175,6 +182,7 @@ pub fn acceptFrom(server: *Server, req: *Request, index: usize) !void {
     req.* = Request{ .stream = try listener.accept(server.io) };
     proto.inc(&counters.total_connections);
     if (from_unix) {
+        req.from_unix = true;
         if (unix_listen.peerCredentials(req.stream)) |credentials| {
             req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
         }
@@ -190,6 +198,20 @@ pub fn peer(req: *Request) ?proto.Peer {
     return req.peer;
 }
 
+/// The peer credential policy (-Drequire-peer-credentials, -Dpeer-allow-uid,
+/// -Dpeer-allow-gid) for connections over the Unix socket. TCP connections are
+/// not subject to it.
+pub fn peerAuthorized(req: *Request, allow_uid: []const u8, allow_gid: []const u8) bool {
+    if (!req.from_unix) return true;
+    return proto.peerAllowed(req.peer, allow_uid, allow_gid);
+}
+
+/// Answers a refused peer with 403 and closes the connection.
+pub fn unauthorizedPeer(req: *Request) void {
+    proto.inc(&counters.unauthorized_peers);
+    respondParseError(req, 403, "unauthorized peer");
+}
+
 /// Connected peer's address, or null when it could not be determined.
 pub fn remoteAddr(req: *Request) ?[]const u8 {
     if (req.remote_addr_len == 0) return null;
@@ -203,16 +225,17 @@ pub const Parked = struct {
     remote_addr_storage: peer_addr.Storage = undefined,
     remote_addr_len: u8 = 0,
     peer: ?proto.Peer = null,
+    from_unix: bool = false,
     request_count: u64 = 0,
 };
 
 pub fn park(req: *const Request) Parked {
-    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .peer = req.peer, .request_count = req.request_count };
+    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .peer = req.peer, .from_unix = req.from_unix, .request_count = req.request_count };
 }
 
 /// Sets `req` up to serve a parked connection.
 pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
-    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .peer = parked.peer, .request_count = parked.request_count };
+    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .peer = parked.peer, .from_unix = parked.from_unix, .request_count = parked.request_count };
     rebind(req, io);
 }
 

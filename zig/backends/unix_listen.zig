@@ -1,6 +1,6 @@
-//! Listening on a Unix-domain socket safely, shared by the backends that do
-//! (`ipc_unixsocket_http`, and `fast_http` alongside TCP): path checks, stale
-//! socket replacement, permissions, cleanup, and peer credentials.
+//! Listening on a Unix-domain socket safely, for `fast_http` (alongside TCP or
+//! alone, which is what `ipc_unixsocket_http` is): path checks, stale socket
+//! replacement, permissions, cleanup, and peer credentials.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
