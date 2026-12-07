@@ -3,14 +3,21 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const proto = @import("meteorite_protocol");
 const ipc = @import("ipc_protocol.zig");
+const build_options = @import("build_options");
+const event_poller = @import("../server/event_poller.zig");
 
 pub const name = "ipc_unixsocket";
-pub const connection_strategy = "unix_socket_single_connection_loop";
-pub const bounded = false;
+/// Connections are served by the event loop (docs/event-loop.md): a client
+/// that is connected but sends nothing holds no worker. Where the OS has no
+/// epoll or kqueue it runs as a pool. Workers and queue follow
+/// -Dfast-http-workers / -Dfast-http-queue.
+pub const event_loop_connections = event_poller.supported;
+pub const pooled_connections = !event_poller.supported;
 pub const threaded_connections = false;
-pub const pooled_connections = false;
-pub const configured_workers: u16 = 0;
-pub const queue_limit: usize = 0;
+pub const connection_strategy = if (event_loop_connections) "ipc_unixsocket_event_loop" else "ipc_unixsocket_pool";
+pub const bounded = true;
+pub const configured_workers: u16 = build_options.fast_http_workers;
+pub const queue_limit: usize = build_options.fast_http_queue;
 pub const supports_peer_credentials = builtin.os.tag == .linux or builtin.os.tag == .macos;
 
 pub const Method = proto.Method;
@@ -184,6 +191,34 @@ pub fn unauthorizedPeer(req: *Request) void {
     respondResult(req, .unauthorized_peer, "text/plain; charset=utf-8", "", "unauthorized peer") catch {
         proto.inc(&counters.connection_errors);
     };
+}
+
+/// What a connection parked by the event loop keeps between frames: no
+/// buffers (it is parked only when nothing is buffered).
+pub const Parked = struct {
+    stream: Io.net.Stream,
+    peer: ?proto.Peer = null,
+    request_count: u64 = 0,
+};
+
+/// Parks the connection and frees the last request's frame.
+pub fn park(req: *Request) Parked {
+    if (req.frame_buffer.len > 0) {
+        std.heap.smp_allocator.free(req.frame_buffer);
+        req.frame_buffer = &.{};
+    }
+    return .{ .stream = req.stream, .peer = req.peer, .request_count = req.request_count };
+}
+
+/// Sets `req` up to serve a parked connection.
+pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
+    req.* = Request{ .stream = parked.stream, .peer = parked.peer, .request_count = parked.request_count };
+    rebind(req, io);
+}
+
+/// Bytes received and not handled yet (pipelined frames).
+pub fn hasBuffered(req: *Request) bool {
+    return req.reader.interface.bufferedLen() > 0;
 }
 
 pub fn rebind(req: *Request, io: Io) void {

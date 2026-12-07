@@ -282,7 +282,45 @@ case "$cli_inspect" in
   *) echo "unexpected ipc cli inspect output: $cli_inspect" >&2; exit 1 ;;
 esac
 
+# Idle connections hold no other client up (MS-17).
+python3 -I fixtures/tests/ipc_idle_client.py native "$NATIVE_SOCK"
+
 kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
+
+# Peer credential policy on the native backend: another uid is refused with
+# result unauthorized_peer (6).
+zig build install-server \
+  -Dmode=release-hybrid \
+  -Dbackend=ipc_unixsocket \
+  -Dgraph-input=fixtures/apps/ipc-native-service/src/main.lua \
+  -Dgraph-output="$NATIVE_GRAPH" \
+  -Dunix-socket-path="$NATIVE_SOCK" "${target_args[@]}" \
+  -Drequire-peer-credentials=true -Dpeer-allow-uid="$(( $(id -u) + 1 ))" \
+  -- "$OUT/native-peer-refused" >"$OUT/native-peer-build.log" 2>&1 || { cat "$OUT/native-peer-build.log" >&2; exit 1; }
+"$OUT/native-peer-refused" >"$OUT/native-peer-refused.log" 2>&1 &
+server_pid=$!
+register_pid "$server_pid"
+for _ in $(seq 1 100); do [[ -S "$NATIVE_SOCK" ]] && break; sleep 0.1; done
+python3 - "$NATIVE_SOCK" <<'PY'
+import socket, struct, sys
+route = b"health.get"
+frame = struct.pack("<IHHQHHI", 20 + len(route), 0, 0, 5, len(route), 0, 0) + route
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    client.connect(sys.argv[1])
+    client.sendall(frame)
+    header = b""
+    while len(header) < 26:
+        chunk = client.recv(26 - len(header))
+        assert chunk, "closed before the response"
+        header += chunk
+result = struct.unpack("<IHHQHHHI", header)[4]
+assert result == 6, f"expected unauthorized_peer (6), got {result}"
+print("ok   ipc_unixsocket: another uid is refused")
+PY
+kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
 
 "$LUA_BIN" src/cli/main.lua graph \
   fixtures/apps/ipc-unixsocket-http-service/src/main.lua \
