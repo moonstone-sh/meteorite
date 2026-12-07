@@ -34,6 +34,7 @@ build-dev = "moon exec ballad -- play Dev_partiture.lua -- --mode hybrid_dev --b
 test-all = "bash tests/run-all.sh && bash tests/build-api-native.sh && bash fixtures/tests/ipc-backends.sh"
 test-fixture = "root=\"$PWD\"; cd fixtures/apps/basic-service && LUA_PATH=\"$root/src/ballad_plugin/?.lua;$root/src/ballad_plugin/?/init.lua;$root/src/?.lua;$root/src/?/init.lua;$root/../ballad/.moonstone/env/share/lua/5.1/?.lua;$root/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;$root/../ballad/src/?.lua;$root/../ballad/src/?/init.lua;;\" luajit \"$root/../ballad/src/main.lua\" play partiture.lua"
 test-web-standards = "bash fixtures/tests/web-standards.sh"
+test-websocket = "bash fixtures/tests/websocket.sh"
 test-registry-export = "bash tests/registry-export.sh"
 test-basic-service-contracts = "bash fixtures/tests/basic-service-contracts.sh"
 test-cross-target = "bash fixtures/tests/cross-target.sh"

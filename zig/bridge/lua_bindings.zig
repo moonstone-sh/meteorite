@@ -1056,3 +1056,95 @@ pub fn lookupZig(comptime T: type, name: []const u8) ?[]const u8 {
 }
 
 // ============================================================
+
+// --- WebSocket and topic bindings (docs/websockets.md) ------------------
+// Methods of `ctx.ws` (self is the ws table) and `ctx:publish`. They act on
+// the current context through the thread-local vtable like the others.
+
+fn luaString(L: ?*c.lua_State, index: c_int) ?[]const u8 {
+    var len: usize = 0;
+    const ptr = c.lua_tolstring(L, index, &len) orelse return null;
+    return ptr[0..len];
+}
+
+/// "binary" as the optional kind argument selects a binary message.
+fn luaIsBinary(L: ?*c.lua_State, index: c_int) bool {
+    const kind = luaString(L, index) orelse return false;
+    return std.mem.eql(u8, kind, "binary");
+}
+
+fn currentWs(L: ?*c.lua_State, comptime what: []const u8) ?struct { vt: *const lua_vtable.VTable, ctx: *anyopaque } {
+    const vt = lua_vtable.current_vtable orelse {
+        _ = luaError(L, what ++ ": no active context", .{});
+        return null;
+    };
+    const ctx = lua_vtable.current_ctx orelse {
+        _ = luaError(L, what ++ ": no active context", .{});
+        return null;
+    };
+    return .{ .vt = vt, .ctx = ctx };
+}
+
+/// ctx.ws:send(data[, "text"|"binary"])
+pub fn l_ws_send(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "ws:send") orelse return c.lua_error(L);
+    const data = luaString(L, 2) orelse return luaError(L, "ws:send: expected a string", .{});
+    cur.vt.ws_send(cur.ctx, luaIsBinary(L, 3), data) catch |err| return luaError(L, "ws:send failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+/// ctx.ws:close([code[, reason]])
+pub fn l_ws_close(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "ws:close") orelse return c.lua_error(L);
+    const code: u16 = if (c.lua_isnumber(L, 2) != 0) @intCast(@max(0, @min(65535, c.lua_tointegerx(L, 2, null)))) else 1000;
+    cur.vt.ws_close(cur.ctx, code, luaString(L, 3) orelse "") catch |err| return luaError(L, "ws:close failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+/// ctx.ws:subscribe(topic)
+pub fn l_ws_subscribe(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "ws:subscribe") orelse return c.lua_error(L);
+    const topic = luaString(L, 2) orelse return luaError(L, "ws:subscribe: expected a topic string", .{});
+    cur.vt.ws_subscribe(cur.ctx, topic) catch |err| return luaError(L, "ws:subscribe failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+/// ctx.ws:unsubscribe(topic)
+pub fn l_ws_unsubscribe(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "ws:unsubscribe") orelse return c.lua_error(L);
+    const topic = luaString(L, 2) orelse return luaError(L, "ws:unsubscribe: expected a topic string", .{});
+    cur.vt.ws_unsubscribe(cur.ctx, topic) catch |err| return luaError(L, "ws:unsubscribe failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+/// ctx.ws:get(key) -> string|nil  (per-connection state)
+pub fn l_ws_get(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "ws:get") orelse return c.lua_error(L);
+    const key = luaString(L, 2) orelse return luaError(L, "ws:get: expected a key string", .{});
+    if (cur.vt.ws_get(cur.ctx, key)) |value| {
+        _ = c.lua_pushlstring(L, value.ptr, value.len);
+    } else {
+        c.lua_pushnil(L);
+    }
+    return 1;
+}
+
+/// ctx.ws:set(key, value)  (strings; encode structured data yourself)
+pub fn l_ws_set(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "ws:set") orelse return c.lua_error(L);
+    const key = luaString(L, 2) orelse return luaError(L, "ws:set: expected a key string", .{});
+    const value = luaString(L, 3) orelse return luaError(L, "ws:set: expected a string value", .{});
+    cur.vt.ws_set(cur.ctx, key, value) catch |err| return luaError(L, "ws:set failed: {s}", .{@errorName(err)});
+    return 0;
+}
+
+/// ctx:publish(topic, data[, "text"|"binary"]) -> delivered count. Works from
+/// any route; inside a WebSocket route the sender is skipped.
+pub fn l_publish(L: ?*c.lua_State) callconv(.c) c_int {
+    const cur = currentWs(L, "publish") orelse return c.lua_error(L);
+    const topic = luaString(L, 2) orelse return luaError(L, "publish: expected a topic string", .{});
+    const data = luaString(L, 3) orelse return luaError(L, "publish: expected a string message", .{});
+    const delivered = cur.vt.publish(cur.ctx, topic, luaIsBinary(L, 4), data) catch |err| return luaError(L, "publish failed: {s}", .{@errorName(err)});
+    c.lua_pushinteger(L, @intCast(delivered));
+    return 1;
+}

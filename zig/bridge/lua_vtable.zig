@@ -35,7 +35,81 @@ pub const VTable = struct {
     allocator: *const fn (ctx: *anyopaque) std.mem.Allocator,
     io: *const fn (ctx: *anyopaque) std.Io,
     run: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, argv: []const []const u8) anyerror![]const u8,
+    ws_info: *const fn (ctx: *anyopaque) ?WsInfo,
+    ws_send: *const fn (ctx: *anyopaque, binary: bool, data: []const u8) anyerror!void,
+    ws_close: *const fn (ctx: *anyopaque, code: u16, reason: []const u8) anyerror!void,
+    ws_subscribe: *const fn (ctx: *anyopaque, topic: []const u8) anyerror!void,
+    ws_unsubscribe: *const fn (ctx: *anyopaque, topic: []const u8) anyerror!void,
+    ws_get: *const fn (ctx: *anyopaque, key: []const u8) ?[]const u8,
+    ws_set: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
+    publish: *const fn (ctx: *anyopaque, topic: []const u8, binary: bool, data: []const u8) anyerror!usize,
 };
+
+/// The current WebSocket event, as Lua sees it in `ctx.ws`.
+pub const WsInfo = struct {
+    event: []const u8,
+    data: []const u8,
+    binary: bool,
+    close_code: ?u16,
+    close_reason: []const u8,
+    id: u64,
+};
+
+fn wsVTableEntries(comptime Ctx: type) type {
+    return struct {
+        const has_ws = @hasField(Ctx, "ws") and @hasDecl(Ctx, "wsSend");
+
+        fn info(ptr: *anyopaque) ?WsInfo {
+            if (comptime !has_ws) return null;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            if (typed.ws == null) return null;
+            const e = typed.ws_event;
+            return .{
+                .event = @tagName(e.kind),
+                .data = e.data,
+                .binary = e.message_kind == .binary,
+                .close_code = e.close_code,
+                .close_reason = e.close_reason,
+                .id = typed.wsId(),
+            };
+        }
+        fn send(ptr: *anyopaque, binary: bool, data: []const u8) anyerror!void {
+            if (comptime !has_ws) return error.NotAWebSocket;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.wsSend(if (binary) .binary else .text, data);
+        }
+        fn close(ptr: *anyopaque, code: u16, reason: []const u8) anyerror!void {
+            if (comptime !has_ws) return error.NotAWebSocket;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.wsClose(code, reason);
+        }
+        fn subscribe(ptr: *anyopaque, topic: []const u8) anyerror!void {
+            if (comptime !has_ws) return error.NotAWebSocket;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.wsSubscribe(topic);
+        }
+        fn unsubscribe(ptr: *anyopaque, topic: []const u8) anyerror!void {
+            if (comptime !has_ws) return error.NotAWebSocket;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.wsUnsubscribe(topic);
+        }
+        fn get(ptr: *anyopaque, key: []const u8) ?[]const u8 {
+            if (comptime !has_ws) return null;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.wsGet(key);
+        }
+        fn set(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+            if (comptime !has_ws) return error.NotAWebSocket;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.wsSet(key, value);
+        }
+        fn publish(ptr: *anyopaque, topic: []const u8, binary: bool, data: []const u8) anyerror!usize {
+            if (comptime !@hasDecl(Ctx, "publish")) return error.PublishUnavailable;
+            const typed: *Ctx = @ptrCast(@alignCast(ptr));
+            return typed.publish(topic, if (binary) .binary else .text, data);
+        }
+    };
+}
 
 pub fn makeVTable(comptime Ctx: type) VTable {
     return .{
@@ -201,6 +275,14 @@ pub fn makeVTable(comptime Ctx: type) VTable {
                 return typed.run(allocator, argv);
             }
         }.f,
+        .ws_info = wsVTableEntries(Ctx).info,
+        .ws_send = wsVTableEntries(Ctx).send,
+        .ws_close = wsVTableEntries(Ctx).close,
+        .ws_subscribe = wsVTableEntries(Ctx).subscribe,
+        .ws_unsubscribe = wsVTableEntries(Ctx).unsubscribe,
+        .ws_get = wsVTableEntries(Ctx).get,
+        .ws_set = wsVTableEntries(Ctx).set,
+        .publish = wsVTableEntries(Ctx).publish,
     };
 }
 

@@ -291,6 +291,11 @@ pub const Session = struct {
         };
 
         var close_event: Event = .{ .kind = .close, .close_code = 1006 };
+        // After the server sends a close (protocol error, handler failure), keep
+        // reading and discarding until the peer's close arrives: closing a socket
+        // with unread data makes the kernel reset it, and the peer would never
+        // see the close frame. The supervisor ends this after a grace period.
+        var draining = false;
         while (!self.shut.load(.acquire)) {
             var head: [14]u8 = undefined;
             prefixed.readExact(head[0..2]) catch break;
@@ -301,11 +306,27 @@ pub const Session = struct {
             };
             const extra = length_bytes + 4;
             prefixed.readExact(head[2 .. 2 + extra]) catch break;
-            const header = (ws.parseHeader(head[0 .. 2 + extra], self.spec.max_frame_bytes) catch |err| {
+            const header = (ws.parseHeader(head[0 .. 2 + extra], if (draining) std.math.maxInt(u63) else self.spec.max_frame_bytes) catch |err| {
+                if (draining) break;
                 self.close(ws.closeCodeFor(err), @errorName(err));
                 close_event.close_code = ws.closeCodeFor(err);
-                break;
+                if (err != error.FrameTooBig) break; // framing is lost; nothing to drain
+                draining = true;
+                // The header was valid apart from its size: skip its payload.
+                const length: u64 = switch (length_bytes) {
+                    2 => std.mem.readInt(u16, head[2..4], .big),
+                    8 => std.mem.readInt(u64, head[2..10], .big),
+                    else => head[1] & 0x7F,
+                };
+                prefixed.discard(length) catch break;
+                continue;
             }).?;
+            if (!draining and self.close_sent) draining = true; // the handler called ws:close
+            if (draining) {
+                if (header.opcode == .close) break;
+                prefixed.discard(header.payload_len) catch break;
+                continue;
+            }
             try payload.resize(allocator, @intCast(header.payload_len));
             prefixed.readExact(payload.items) catch break;
             ws.unmask(payload.items, header.mask, 0);
@@ -314,7 +335,8 @@ pub const Session = struct {
             const event = assembler.feedFrame(header, payload.items) catch |err| {
                 self.close(ws.closeCodeFor(err), @errorName(err));
                 close_event.close_code = ws.closeCodeFor(err);
-                break;
+                draining = true;
+                continue;
             };
             switch (event) {
                 .none, .pong => {},
@@ -331,7 +353,7 @@ pub const Session = struct {
                 .message => |m| handler.call(handler.ptr, self, .{ .kind = .message, .data = m.data, .message_kind = m.kind }) catch |err| {
                     self.close(ws.CloseCode.internal_error, @errorName(err));
                     close_event.close_code = ws.CloseCode.internal_error;
-                    break;
+                    draining = true;
                 },
             }
         }
@@ -364,12 +386,22 @@ const Prefixed = struct {
         }
         if (filled < out.len) try self.inner.readSliceAll(out[filled..]);
     }
+
+    fn discard(self: *Prefixed, count: u64) !void {
+        var left = count;
+        const from_leftover = @min(left, self.leftover.len);
+        self.leftover = self.leftover[@intCast(from_leftover)..];
+        left -= from_leftover;
+        if (left > 0) try self.inner.discardAll64(left);
+    }
 };
 
 /// Per-route connection caps, keyed by route id at comptime.
 pub fn RouteSlots(comptime route_id: []const u8) type {
-    _ = route_id;
     return struct {
+        /// Referenced so each route gets its own type (and counter): Zig gives
+        /// generic structs that capture nothing a single shared identity.
+        pub const id = route_id;
         var active = std.atomic.Value(u32).init(0);
 
         pub fn acquire(max: u32) bool {
@@ -519,4 +551,16 @@ test "session closes with the right code on protocol errors" {
     client.shutdown(io, .both) catch {};
     thread.join();
     try testing.expectEqualStrings("oc", echo.events.items);
+}
+
+test "route slots are per route" {
+    const A = RouteSlots("a");
+    const B = RouteSlots("b");
+    try testing.expect(A.acquire(1));
+    try testing.expect(!A.acquire(1));
+    try testing.expect(B.acquire(1)); // a separate counter
+    A.release();
+    B.release();
+    try testing.expect(A.acquire(1));
+    A.release();
 }
