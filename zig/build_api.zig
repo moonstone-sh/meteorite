@@ -43,6 +43,35 @@ pub const Options = struct {
     native: NativeOptions = .{},
 };
 
+/// What a backend is (transport, wire protocol, capabilities). The values
+/// live in backends/backends.zon, which src/core/backends.lua reads too.
+pub const BackendFacts = struct {
+    transport: []const u8,
+    protocol: []const u8,
+    http_headers: bool,
+    cookies: bool,
+    cors: bool,
+    redirects: bool,
+    ipc_metadata: bool,
+    peer_credentials: bool,
+    static_files: bool,
+};
+
+pub const backend_facts: struct {
+    std_http: BackendFacts,
+    fast_http: BackendFacts,
+    ipc_unixsocket_http: BackendFacts,
+    ipc_unixsocket: BackendFacts,
+} = @import("backends/backends.zon");
+
+/// The facts of a backend by name, or null for an unknown one.
+pub fn backendFacts(name: []const u8) ?BackendFacts {
+    inline for (@typeInfo(@TypeOf(backend_facts)).@"struct".fields) |field| {
+        if (std.mem.eql(u8, name, field.name)) return @field(backend_facts, field.name);
+    }
+    return null;
+}
+
 pub const Service = struct {
     executable: *std.Build.Step.Compile,
     install_step: *std.Build.Step,
@@ -151,9 +180,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
     const peer_allow_gid = options.peer_allow_gid;
     const router_dispatch = options.router_dispatch;
     const dev_events_path = options.dev_events_path;
-    if (!std.mem.eql(u8, backend, "ipc_unixsocket") and !std.mem.eql(u8, backend, "ipc_unixsocket_http") and !std.mem.eql(u8, backend, "std_http") and !std.mem.eql(u8, backend, "fast_http")) {
+    const facts = backendFacts(backend) orelse
         std.debug.panic("unsupported -Dbackend={s}; expected ipc_unixsocket, ipc_unixsocket_http, std_http, or fast_http", .{backend});
-    }
     if (!std.mem.eql(u8, fast_http_strategy, "threaded_probe") and !std.mem.eql(u8, fast_http_strategy, "pool") and !std.mem.eql(u8, fast_http_strategy, "event_loop")) {
         std.debug.panic("unsupported -Dfast-http-strategy={s}; expected threaded_probe, pool or event_loop", .{fast_http_strategy});
     }
@@ -167,13 +195,6 @@ pub fn addService(b: *std.Build, options: Options) Service {
         options.optimize;
     const lua_runtime = !std.mem.eql(u8, mode, "release-static");
     const lua_state_strategy = if (lua_runtime and std.mem.eql(u8, hybrid_profile, "optimized")) "per_thread_cached_refs" else if (lua_runtime and std.mem.eql(u8, hybrid_profile, "single_owner")) "single_owner_locked" else if (lua_runtime) "per_request_state" else "none";
-    const is_native_ipc = std.mem.eql(u8, backend, "ipc_unixsocket");
-    const is_unix_transport = is_native_ipc or std.mem.eql(u8, backend, "ipc_unixsocket_http");
-    // The peer credential policy applies to Unix-socket connections: the
-    // native IPC backend and fast_http's Unix listener (ipc_unixsocket_http,
-    // or fast_http with `unix_socket`). std_http never listens on one.
-    const enforces_peer_credentials = !std.mem.eql(u8, backend, "std_http");
-
     const project_graph_input = projectPath(b, project_root, graph_input);
     const project_graph_output = projectPath(b, project_root, graph_output);
     const project_lua_root = projectPath(b, project_root, lua_root);
@@ -244,8 +265,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
     , .{
         mode,
         backend,
-        if (is_unix_transport) "unix" else "tcp",
-        if (is_native_ipc) "meteorite.ipc.v0" else "http/1.1",
+        facts.transport,
+        facts.protocol,
         fast_http_strategy,
         fast_http_workers,
         fast_http_queue,
@@ -256,13 +277,13 @@ pub fn addService(b: *std.Build, options: Options) Service {
         require_peer_credentials,
         peer_allow_uid,
         peer_allow_gid,
-        !is_native_ipc,
-        !is_native_ipc,
-        !is_native_ipc,
-        !is_native_ipc,
-        is_native_ipc,
-        enforces_peer_credentials,
-        !is_native_ipc,
+        facts.http_headers,
+        facts.cookies,
+        facts.cors,
+        facts.redirects,
+        facts.ipc_metadata,
+        facts.peer_credentials,
+        facts.static_files,
         lua_runtime,
         hybrid_profile,
         lua_state_strategy,

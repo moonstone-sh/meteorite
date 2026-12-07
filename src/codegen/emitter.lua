@@ -215,26 +215,10 @@ local function plugin_descriptor(plugin)
   }
 end
 
-local function backend_capabilities(backend)
-  local is_native_ipc = backend == "ipc_unixsocket"
-  return {
-    http_headers = not is_native_ipc,
-    cookies = not is_native_ipc,
-    cors = not is_native_ipc,
-    redirects = not is_native_ipc,
-    ipc_metadata = is_native_ipc,
-    peer_credentials = false,
-    static_files = not is_native_ipc,
-  }
-end
-
-local function backend_transport(backend)
-  return (backend == "ipc_unixsocket" or backend == "ipc_unixsocket_http") and "unix" or "tcp"
-end
-
-local function backend_protocol(backend)
-  return backend == "ipc_unixsocket" and "meteorite.ipc.v0" or "http/1.1"
-end
+local backends = require("core.backends")
+local backend_capabilities = backends.capabilities
+local backend_transport = backends.transport
+local backend_protocol = backends.protocol
 
 local function build_partitions(graph, routes_text, graph_hash, mode, backend)
   local routes = {}
