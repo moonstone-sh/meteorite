@@ -160,8 +160,10 @@ big). Requests that are not valid upgrades get `400`, or `426` with
   worker stays free for HTTP, so WebSocket connections are capped at
   `workers - 1` (further upgrades get `503`). Size `-Dfast-http-workers`
   accordingly.
-- `std_http` and the Unix-socket backends serve one connection at a time, so
-  WebSocket routes are a build error there.
+- `ipc_unixsocket_http` is `fast_http` on a Unix socket: as above, under its
+  `-Dfast-http-strategy`.
+- `std_http` serves one connection at a time and `ipc_unixsocket` speaks
+  `meteorite.ipc.v0`, so WebSocket routes are a build error there.
 
 ## Testing
 

@@ -29,8 +29,12 @@ local app = m.app({
 - `tcp = false` drops the TCP listener; it needs a `unix_socket`.
 - These options need the `fast_http` backend; other backends refuse them at
   build time. `ipc_unixsocket` and `ipc_unixsocket_http` keep their own
-  socket options (`--unix-socket-path`, docs/ipc-unix-socket.md) and serve one
-  connection at a time.
+  socket options (`--unix-socket-path`, docs/ipc-unix-socket.md).
+  `ipc_unixsocket_http` is this same server with `tcp = false`, its socket
+  taken from those options (default mode `0660`).
+- `-Drequire-peer-credentials` (and `-Dpeer-allow-uid` / `-Dpeer-allow-gid`)
+  apply to connections over the socket: a refused peer gets `403` and the
+  connection closes. TCP connections are not subject to them.
 
 The server prints one `Listening:` line per listener:
 

@@ -9,7 +9,17 @@ Meteorite now has two Unix-socket backends with intentionally different semantic
 
 Use `ipc_unixsocket` for local IPC/message APIs. Use `ipc_unixsocket_http` when you need existing HTTP routes to remain HTTP-compatible while moving the listener from TCP to a Unix socket.
 
-Both serve one connection at a time. For concurrent local clients, WebSockets or SSE over a socket, use `fast_http` with `unix_socket` instead (docs/unix-socket.md).
+Both serve clients concurrently (since 0.9.0): a client that connects and sends nothing does not hold the others up.
+
+## Concurrency
+
+- `ipc_unixsocket_http` is `fast_http` listening only on the Unix socket from `--unix-socket-path` / `--unix-socket-mode` (`-Dunix-socket-path`, `-Dunix-socket-mode`, default `0660`). It runs under `-Dfast-http-strategy` (`threaded_probe` by default, or `pool` / `event_loop`, docs/event-loop.md) and has everything `fast_http` has: keep-alive, streams, SSE, WebSockets, uploads, `ctx:peer()`. It is the same server as `m.app({ unix_socket = ..., tcp = false })` on `fast_http` (docs/unix-socket.md); the difference is only where the socket options come from (build options rather than the app). App `unix_socket` / `tcp` options are refused with this backend, as before.
+- `ipc_unixsocket` runs `meteorite.ipc.v0` on the event-loop strategy (a pool where the OS has no epoll or kqueue): a connection waiting between frames is parked and holds no worker; frames are answered by `-Dfast-http-workers` workers (default: one per CPU). The wire format is unchanged: frames on one connection are answered in order, with their request ids.
+- Neither has a read timeout yet: a client that sends part of a request or frame and stops holds one worker (`ipc_unixsocket`, `event_loop`, `pool`) or one thread (`threaded_probe`) until it disconnects. Other clients are still served while workers remain.
+
+Before 0.9.0 both served one connection at a time with no idle timeout.
+
+Until 0.9.0 the socket of `ipc_unixsocket_http` was replaced even while another instance listened on it; now a live socket is refused (`AddressInUse`) and only a stale one is replaced, as for `fast_http`. `ipc_unixsocket` still replaces any socket at its path.
 
 ## Backend Selection
 
@@ -25,6 +35,8 @@ meteorite build --backend ipc_unixsocket_http \
   --mode hybrid \
   --unix-socket-path /tmp/meteorite-http.sock
 ```
+
+The same with `zig build`: `-Dbackend=ipc_unixsocket_http -Dunix-socket-path=/tmp/meteorite-http.sock` (and `-Dfast-http-strategy=event_loop` to park idle connections).
 
 For repeatable project defaults, put the same explicit arguments in a
 Moonstone script or generated Ballad partiture. Meteorite no longer reads a
@@ -169,7 +181,9 @@ Peer credentials are platform-specific IPC facts:
 - `-Drequire-peer-credentials=true` is fail-closed: unsupported targets return `PeerCredentialsUnsupported` at startup instead of serving unauthenticated peers.
 - Release manifests record peer policy fields (`require_peer_credentials`, `peer_allow_uid`, `peer_allow_gid`) under backend socket metadata for auditability.
 - When peer credentials are required, supported targets read local peer identity and expose safe facts through `ctx:peer()` as `{ uid, gid, pid? }`.
-- Unauthorized peers are rejected with the deterministic IPC `unauthorized_peer` result code and counted separately as `unauthorized_peers`.
+- `-Dpeer-allow-uid` / `-Dpeer-allow-gid` narrow the policy to one uid and/or gid; a connection whose peer the kernel cannot report is refused.
+- Unauthorized peers are rejected with the deterministic IPC `unauthorized_peer` result code (`ipc_unixsocket`) or `403 unauthorized peer` and a closed connection (`ipc_unixsocket_http`), and counted separately as `unauthorized_peers`.
+- The policy applies to every connection over a Unix socket: `ipc_unixsocket`, `ipc_unixsocket_http`, and `fast_http`'s `unix_socket` listener. `fast_http` connections over TCP are not subject to it.
 - Continue to deploy with filesystem permissions and supervisor-owned runtime directories; peer authorization is an additional local check, not a replacement for socket permissions.
 
 
@@ -189,7 +203,7 @@ Last reviewed: 2026-07-11
 Meteorite has separate graph projections:
 
 ```text
-HTTP authoring:     app:get('/users/:id', handler)       -> HTTP route graph -> std_http | fast_http | ipc_unixsocket_http
+HTTP authoring:     app:get('/users/:id', handler)       -> HTTP route graph -> std_http | fast_http | ipc_unixsocket_http (fast_http on a Unix socket)
 Message authoring:  app:message('users.get', handler)    -> message graph    -> ipc_unixsocket
 ```
 
@@ -267,5 +281,7 @@ Annotation: IPC JSON validation accepts `content_type=application/json` metadata
 - [x] JSON body validation returns `validation_error` with `json_body` diagnostic metadata.
 - [x] Native control messages expose stats/meta/reset over IPC.
 - [x] `ipc_unixsocket_http` fixture builds and serves HTTP/1.1 routes over a Unix domain socket.
+- [x] Idle connections do not hold other clients up, on both backends (`fixtures/tests/ipc_idle_client.py`).
+- [x] Peer credential policy: an allowed uid is served; another uid gets `403` (`ipc_unixsocket_http`) or `unauthorized_peer` (`ipc_unixsocket`).
 
 Annotation: `fixtures/tests/ipc-backends.sh` now builds and runs `fixtures/apps/ipc-native-service`, sends real `meteorite.ipc.v0` frames over a Unix socket, verifies message dispatch/validation/control-message behavior, and verifies the `ipc_unixsocket_http` fixture serves normal HTTP routes through `curl --unix-socket`.

@@ -33,6 +33,23 @@ port at run time.
 UNIX socket backends take their path and mode from build options
 (`-Dunix-socket-path`, `-Dunix-socket-mode`), not from the environment.
 
+### Backends and concurrency
+
+| Backend | Connections |
+|---|---|
+| `fast_http` | concurrent: `-Dfast-http-strategy` `threaded_probe` (default), `pool` or `event_loop` (docs/event-loop.md) |
+| `ipc_unixsocket_http` | `fast_http` on a Unix socket only; same strategies |
+| `ipc_unixsocket` | concurrent: event loop (pool without epoll/kqueue), `-Dfast-http-workers` workers |
+| `std_http` | **one at a time**: a reference backend, not for exposed servers |
+
+`std_http` serves one connection at a time, so a slow client delays every
+other one. Its read timeout bounds that: `-Dstd-http-timeout-ms` (default
+`10000`, `0` waits forever) is the time a whole request head has to arrive
+(also the idle time allowed between keep-alive requests) and the longest a
+body read waits. A connection out of time is closed without a response. The
+timeout is not applied on Windows. The server states the limitation at
+start-up. Use `fast_http` for anything reachable by untrusted clients.
+
 ## Systemd (Linux)
 
 ### Service Unit

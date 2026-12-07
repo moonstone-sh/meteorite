@@ -133,8 +133,10 @@ meteorite/
 │   ├── helpers/
 │   │   └── data_cruncher.zig  ← Demo Zig helper
 │   └── backends/
-│       ├── std_http.zig       ← std.http-based backend
-│       └── fast_http.zig      ← High-performance threaded/pool backend
+│       ├── std_http.zig       ← std.http-based backend (one connection at a time, read timeout)
+│       ├── fast_http.zig      ← Concurrent backend (threaded/pool/event loop); also ipc_unixsocket_http
+│       ├── unix_socket.zig    ← ipc_unixsocket: native meteorite.ipc.v0 frames on the event loop
+│       └── unix_listen.zig    ← Safe Unix-socket listening and peer credentials
 │
 ├── scripts/
 │   ├── build-target-lua.sh    ← Cross-compile PUC Lua from source with zig cc
@@ -203,7 +205,8 @@ Meteorite's `build.zig` is the core build driver. It:
 | `-Dproject-root` | `.` | Project root (for Ballad release builds) |
 | `-Dmeteorite-cli` | auto-detected | Meteorite CLI Lua entrypoint |
 | `-Dlua-root` | `.moonstone/env/libexec/lua/files` | Lua runtime root with `include/` and `lib/` |
-| `-Dbackend` | `fast_http` | `fast_http` or `std_http` |
+| `-Dbackend` | `fast_http` | `fast_http`, `std_http`, `ipc_unixsocket` (native frames), `ipc_unixsocket_http` (`fast_http` on the Unix socket only) |
+| `-Dstd-http-timeout-ms` | `10000` | `std_http` read timeout (it serves one connection at a time); `0` waits forever |
 | `-Dhybrid-profile` | `default` | `default` or `optimized` (affects Lua state strategy) |
 | `-Drouter-dispatch` | `method_buckets` | `method_buckets`, `static_fast_path`, `param_matchers`, `legacy_scan` |
 | `-Dtarget` | native | Zig cross-compilation target |
