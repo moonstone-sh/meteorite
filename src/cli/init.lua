@@ -116,10 +116,11 @@ local function manifest_has_named_entry(document, section, name)
   return section_json:find('"name":' .. json_string_pattern(name)) ~= nil
 end
 
---- Dependencies `meteorite init` adds to a Moonstone host (bump the Meteorite
---- constraint with each release; tests/init.lua checks against this table).
+--- Dependencies `meteorite init` adds to a Moonstone host (the Meteorite
+--- constraint follows src/cli/version.lua; tests/init.lua checks against
+--- this table).
 init.host_dependencies = {
-  { name = "moonstone/meteorite", constraint = "^0.8.0", role = "dev" },
+  { name = "moonstone/meteorite", constraint = require("cli.version").constraint(), role = "dev" },
   { name = "moonstone/ballad", constraint = "^0.4.3", role = "tool" },
 }
 

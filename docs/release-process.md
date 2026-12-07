@@ -5,8 +5,10 @@ keeps published claims tied to reproducible artifacts.
 
 ## Prepare
 
-1. Update the version in `moonstone.toml` and add a release-note document under
-   `docs/release-notes/`.
+1. Update the version in `src/cli/version.lua` (the CLI, `meteorite init` and
+   the generated app manifest read it from there) and the `[package]` version
+   in `moonstone.toml` to match (`tests/version.lua` fails otherwise); add a
+   release-note document under `docs/release-notes/`.
 2. Run `bash tests/release-gate.sh` from a clean checkout with the required
    Moonstone/Ballad/Zig toolchain.
 3. Create or update the dated audit in `docs/maintenance/` with the tested
