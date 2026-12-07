@@ -31,6 +31,13 @@ pub fn StartupLog(comptime graph: anytype, comptime backend: anytype, comptime b
                 });
                 if (config.tcp) std.debug.print("Listening: http://{s}:{d}\n", .{ config.host, config.port });
                 if (config.unix_path.len > 0) std.debug.print("Listening: unix://{s}\n", .{config.unix_path});
+                if (comptime @hasDecl(backend, "read_timeout_enabled")) {
+                    if (backend.read_timeout_enabled) {
+                        std.debug.print("Note: {s} serves one connection at a time (not for exposed servers); a client gets {d} ms per read\n", .{ backend.name, backend.read_timeout_ms });
+                    } else {
+                        std.debug.print("Note: {s} serves one connection at a time with no read timeout: a silent client stalls the others (not for exposed servers)\n", .{backend.name});
+                    }
+                }
             }
         }
     };

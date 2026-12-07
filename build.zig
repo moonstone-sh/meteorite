@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
         .fast_http_strategy = b.option([]const u8, "fast-http-strategy", "fast_http strategy: threaded_probe, pool or event_loop") orelse "threaded_probe",
         .fast_http_workers = b.option(u16, "fast-http-workers", "fast_http pool worker count; 0 means CPU count") orelse 0,
         .fast_http_queue = b.option(u16, "fast-http-queue", "fast_http pool queue limit") orelse 1024,
+        .std_http_timeout_ms = b.option(u32, "std-http-timeout-ms", "std_http: how long a read waits for the client, in ms; 0 waits forever") orelse 10000,
         .benchmark_instrumentation = b.option(bool, "benchmark-instrumentation", "Enable fixture benchmark counters and metadata") orelse false,
         .unix_socket_path = b.option([]const u8, "unix-socket-path", "unix_socket path") orelse "/tmp/meteorite.sock",
         .unix_socket_mode = b.option([]const u8, "unix-socket-mode", "unix_socket filesystem mode") orelse "0660",

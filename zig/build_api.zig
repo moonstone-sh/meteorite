@@ -29,6 +29,8 @@ pub const Options = struct {
     fast_http_strategy: []const u8 = "threaded_probe",
     fast_http_workers: u16 = 0,
     fast_http_queue: u16 = 1024,
+    /// std_http: how long a read waits for the client (0: forever).
+    std_http_timeout_ms: u32 = 10000,
     benchmark_instrumentation: bool = false,
     unix_socket_path: []const u8 = "/tmp/meteorite.sock",
     unix_socket_mode: []const u8 = "0660",
@@ -213,6 +215,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
         \\pub const fast_http_strategy = "{s}";
         \\pub const fast_http_workers = {};
         \\pub const fast_http_queue = {};
+        \\pub const std_http_timeout_ms = {};
         \\pub const unix_socket_path = "{s}";
         \\pub const unix_socket_mode = "{s}";
         \\pub const unix_socket_unlink_stale = {};
@@ -246,6 +249,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
         fast_http_strategy,
         fast_http_workers,
         fast_http_queue,
+        options.std_http_timeout_ms,
         unix_socket_path,
         unix_socket_mode,
         unix_socket_unlink_stale,
