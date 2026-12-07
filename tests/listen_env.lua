@@ -33,4 +33,45 @@ test "listen rejects env names that are not variable names" (function()
     "host_env must be an environment variable name", "invalid host_env")
 end)
 
+test "unix_socket and tcp are carried to the listen config" (function()
+  local graph = graph_for({
+    name = "unix",
+    unix_socket = { path = "/run/user/1000/node.sock", path_env = "NODE_SOCKET" },
+    tcp = false,
+  })
+  test.assert_eq(graph.listen.unix_path, "/run/user/1000/node.sock", "unix_path")
+  test.assert_eq(graph.listen.unix_path_env, "NODE_SOCKET", "unix_path_env")
+  test.assert_eq(graph.listen.unix_mode, "0600", "default mode")
+  test.assert_eq(graph.listen.tcp, false, "tcp")
+  local env_only = graph_for({ name = "env-only", unix_socket = { path_env = "NODE_SOCKET", mode = "660" } })
+  test.assert_eq(env_only.listen.unix_path, "", "no declared path")
+  test.assert_eq(env_only.listen.unix_mode, "660", "mode")
+  test.assert_eq(env_only.listen.tcp, nil, "tcp stays the default")
+end)
+
+test "unix_socket and tcp reject bad values" (function()
+  test.assert_error(function() graph_for({ name = "a", unix_socket = "/tmp/x.sock" }) end, "unix_socket must be a table", "not a table")
+  test.assert_error(function() graph_for({ name = "b", unix_socket = {} }) end, "needs a path or a path_env", "empty")
+  test.assert_error(function() graph_for({ name = "c", unix_socket = { path = "x.sock" } }) end, "must be an absolute path", "relative")
+  test.assert_error(function() graph_for({ name = "d", unix_socket = { path = "/" .. string.rep("a", 120) } }) end, "at most 107 bytes", "too long")
+  test.assert_error(function() graph_for({ name = "e", unix_socket = { path = "/x.sock", mode = "0999" } }) end, "octal permissions", "bad mode")
+  test.assert_error(function() graph_for({ name = "f", unix_socket = { path = "/x.sock", owner = "me" } }) end, "unix_socket.owner is not an option", "unknown key")
+  test.assert_error(function() graph_for({ name = "g", unix_socket = { path_env = "A-B" } }) end, "path_env must be an environment variable name", "bad env")
+  test.assert_error(function() graph_for({ name = "h", tcp = false }) end, "tcp = false needs a unix_socket", "tcp off, no socket")
+  test.assert_error(function() graph_for({ name = "i", tcp = "no" }) end, "tcp must be a boolean", "tcp type")
+end)
+
+test "unix_socket needs the fast_http backend" (function()
+  local emitter = require("codegen.emitter")
+  local app = m.app({ name = "unix-std", unix_socket = { path = "/tmp/x.sock" } })
+  app:get("/", "handlers.ok")
+  local out = os.tmpname()
+  os.remove(out)
+  for _, backend in ipairs({ "std_http", "ipc_unixsocket_http", "ipc_unixsocket" }) do
+    test.assert_error(function() emitter.emit(app, { output = out, backend = backend }) end,
+      "backend-incompatible listen options", backend)
+  end
+  os.execute("rm -rf '" .. out .. "'")
+end)
+
 test.run()

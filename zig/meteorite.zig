@@ -18,6 +18,15 @@ pub const ListenConfig = struct {
     /// Empty: the address is exactly what the app declared at build time.
     host_env: []const u8 = "",
     port_env: []const u8 = "",
+    /// `fast_http` only: listen on host:port (false: only on the Unix socket).
+    tcp: bool = true,
+    /// `fast_http` only: also listen on this Unix-domain socket
+    /// (`unix_socket = { path, path_env, mode }`, docs/unix-socket.md).
+    unix_path: []const u8 = "",
+    unix_path_env: []const u8 = "",
+    /// Empty: "0600". (Every default here must be empty: std.zon.parse.free
+    /// frees whatever the field holds, and a literal cannot be freed.)
+    unix_mode: []const u8 = "",
 };
 
 pub const BackendContract = struct {
@@ -87,8 +96,15 @@ pub fn compile(comptime spec: anytype) type {
 
             var server = if (@hasField(backend.ListenConfig, "path"))
                 try backend.listen(.{ .path = build_info.unix_socket_path, .mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io })
-            else
-                try backend.listen(.{ .host = config.host, .port = config.port, .io = io });
+            else if (@hasField(backend.ListenConfig, "unix_path"))
+                backend.listen(.{ .host = config.host, .port = config.port, .tcp = config.tcp, .unix_path = config.unix_path, .unix_mode = if (config.unix_mode.len == 0) "0600" else config.unix_mode, .io = io }) catch |err| {
+                    if (config.unix_path.len > 0) std.debug.print("meteorite: cannot listen on {s}: {s}\n", .{ config.unix_path, @errorName(err) });
+                    return err;
+                }
+            else blk: {
+                if (config.unix_path.len > 0 or !config.tcp) return error.UnixSocketNeedsFastHttp;
+                break :blk try backend.listen(.{ .host = config.host, .port = config.port, .io = io });
+            };
             defer server.deinit();
 
             signals.installHandlers();
@@ -98,15 +114,25 @@ pub fn compile(comptime spec: anytype) type {
             // The raw listening fd, used only to poll it alongside the
             // shutdown self-pipe in `signals.waitForAcceptable` -- it is
             // never shut down or closed ahead of `server.deinit()` below.
-            const listen_fd = server.inner.socket.handle;
+            var listen_fd_storage: [2]Io.net.Socket.Handle = undefined;
+            const listen_fds: []const Io.net.Socket.Handle = if (comptime @hasDecl(backend, "listenerFds"))
+                backend.listenerFds(&server, &listen_fd_storage)
+            else blk: {
+                listen_fd_storage[0] = server.inner.socket.handle;
+                break :blk listen_fd_storage[0..1];
+            };
             var accept_failures: u32 = 0;
             while (true) {
-                if (!signals.waitForAcceptable(listen_fd)) {
+                const ready = (if (listen_fds.len == 1)
+                    (if (signals.waitForAcceptable(listen_fds[0])) @as(?usize, 0) else null)
+                else
+                    signals.waitForAnyAcceptable(listen_fds)) orelse {
                     gracefulShutdown(io);
                     break;
-                }
+                };
                 var request: backend.Request = undefined;
-                backend.accept(&server, &request) catch |err| {
+                const accepted = if (comptime @hasDecl(backend, "acceptFrom")) backend.acceptFrom(&server, &request, ready) else backend.accept(&server, &request);
+                accepted catch |err| {
                     if (signals.isShutdownRequested()) {
                         // A shutdown signal raced the poll-then-accept
                         // window (e.g. a second signal arrived while this

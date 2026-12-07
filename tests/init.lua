@@ -64,10 +64,10 @@ test "meteorite init augments an empty Moonstone host with canonical tools" (fun
   })
 
   local updated = read_file(manifest_path)
-  test.assert_true(updated:find('name = "moonstone/meteorite"', 1, true) ~= nil)
-  test.assert_true(updated:find('constraint = "^0.3.13"', 1, true) ~= nil)
-  test.assert_true(updated:find('name = "moonstone/ballad"', 1, true) ~= nil)
-  test.assert_true(updated:find('constraint = "^0.4.3"', 1, true) ~= nil)
+  for _, dependency in ipairs(init.host_dependencies) do
+    test.assert_true(updated:find('name = "' .. dependency.name .. '"', 1, true) ~= nil)
+    test.assert_true(updated:find('constraint = "' .. dependency.constraint .. '"', 1, true) ~= nil)
+  end
   test.assert_true(updated:find('[dependencies.tool]', 1, true) == nil)
   test.assert_true(updated:find('role = "dev"', 1, true) ~= nil)
   test.assert_true(updated:find('[scripts]', 1, true) ~= nil)

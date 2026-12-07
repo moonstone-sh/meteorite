@@ -34,7 +34,7 @@ end
 local app
 app = c.create({
   name = "meteorite",
-  version = "0.7.1",
+  version = "0.8.0",
   description = "Moonstone-zig service compiler prototype",
 
   root = c.node({

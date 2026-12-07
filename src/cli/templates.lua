@@ -443,7 +443,7 @@ function handler_sync.moonstone_manifest(name, build_mode)
     "",
     "[[dependencies]]",
     "name = \"moonstone/meteorite\"",
-    "constraint = \"^0.7.1\"",
+    "constraint = \"^0.8.0\"",
     "role = \"dev\"",
     "",
     "[[dependencies]]",
