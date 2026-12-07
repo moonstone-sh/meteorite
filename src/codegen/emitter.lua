@@ -152,6 +152,7 @@ local function route_shape_descriptor(route)
     message = route.message,
     method = helpers.method_enum(route.method),
     raw_path = route.raw_path,
+    websocket = route.websocket,
     path = { segments = segments },
     params = params,
     query = query,

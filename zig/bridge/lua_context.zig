@@ -30,6 +30,13 @@ const l_cookie = lua_bindings.l_cookie;
 const l_set_cookie = lua_bindings.l_set_cookie;
 const l_http = lua_bindings.l_http;
 const l_auth = lua_bindings.l_auth;
+const l_ws_send = lua_bindings.l_ws_send;
+const l_ws_close = lua_bindings.l_ws_close;
+const l_ws_subscribe = lua_bindings.l_ws_subscribe;
+const l_ws_unsubscribe = lua_bindings.l_ws_unsubscribe;
+const l_ws_get = lua_bindings.l_ws_get;
+const l_ws_set = lua_bindings.l_ws_set;
+const l_publish = lua_bindings.l_publish;
 const l_zig = lua_bindings.l_zig;
 const l_get = lua_bindings.l_get;
 const l_set = lua_bindings.l_set;
@@ -141,6 +148,34 @@ fn pushCoreContextMethods(L: *c.lua_State) void {
     pushMethod(L, "debug", l_debug);
     pushMethod(L, "shared_counter", l_shared_counter);
     pushMethod(L, "worker_counter", l_worker_counter);
+    pushMethod(L, "publish", l_publish);
+}
+
+/// `ctx.ws` for WebSocket routes: the event and per-connection methods.
+fn pushWebSocketTable(L: *c.lua_State, ctx: anytype, vtable: *const VTable) void {
+    const info = vtable.ws_info(ctx) orelse return;
+    c.lua_newtable(L);
+    _ = c.lua_pushlstring(L, @ptrCast(info.event.ptr), info.event.len);
+    c.lua_setfield(L, -2, "event");
+    _ = c.lua_pushlstring(L, @ptrCast(info.data.ptr), info.data.len);
+    c.lua_setfield(L, -2, "data");
+    _ = c.lua_pushstring(L, if (info.binary) "binary" else "text");
+    c.lua_setfield(L, -2, "kind");
+    if (info.close_code) |code| {
+        c.lua_pushinteger(L, code);
+        c.lua_setfield(L, -2, "code");
+        _ = c.lua_pushlstring(L, @ptrCast(info.close_reason.ptr), info.close_reason.len);
+        c.lua_setfield(L, -2, "reason");
+    }
+    c.lua_pushinteger(L, @intCast(info.id));
+    c.lua_setfield(L, -2, "id");
+    pushMethod(L, "send", l_ws_send);
+    pushMethod(L, "close", l_ws_close);
+    pushMethod(L, "subscribe", l_ws_subscribe);
+    pushMethod(L, "unsubscribe", l_ws_unsubscribe);
+    pushMethod(L, "get", l_ws_get);
+    pushMethod(L, "set", l_ws_set);
+    c.lua_setfield(L, -2, "ws");
 }
 
 /// Push a validated request value using the Lua type its declared schema kind
@@ -240,6 +275,7 @@ pub fn pushFullRequestTable(comptime handler: anytype, L: *c.lua_State, ctx: any
 
     pushParamsTable(L, ctx, vtable);
     pushQueryTable(L, ctx, vtable);
+    pushWebSocketTable(L, ctx, vtable);
 
     c.lua_newtable(L);
     c.lua_setfield(L, -2, "state");
@@ -271,6 +307,7 @@ fn pushLazyContextTable(comptime handler: anytype, L: *c.lua_State, ctx: anytype
     pushCoreContextMethods(L);
     pushParamsTable(L, ctx, vtable);
     pushQueryTable(L, ctx, vtable);
+    pushWebSocketTable(L, ctx, vtable);
     c.lua_newtable(L);
     c.lua_setfield(L, -2, "state");
     return 1;

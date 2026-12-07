@@ -134,8 +134,8 @@ end
 ---@field all fun(self: MeteoriteApp, path: string, options: MeteoriteRouteOptions, handler: MeteoriteHandler): table
 ---@field route fun(self: MeteoriteApp, method: string, path: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table
 ---@field message fun(self: MeteoriteApp, name: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table
----@field websocket fun(self: MeteoriteApp, path: string, ...): nil Unsupported in the current release; fails with an explicit diagnostic
----@field ws fun(self: MeteoriteApp, path: string, ...): nil Unsupported alias for websocket
+---@field ws fun(self: MeteoriteApp, path: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table WebSocket route (docs/websockets.md)
+---@field websocket fun(self: MeteoriteApp, path: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table Alias of ws
 ---@field use fun(self: MeteoriteApp, plugin_or_middleware: table|function, options?: table): MeteoriteApp
 ---@field mount fun(self: MeteoriteApp, prefix: string, options_or_fn?: table|function, maybe_fn?: function): MeteoriteApp
 ---@field scope fun(self: MeteoriteApp, prefix: string, options_or_fn?: table|function, maybe_fn?: function): MeteoriteApp
@@ -201,24 +201,85 @@ function App:route(method, path, options_or_handler, maybe_handler)
   return add_route(self, string.upper(method), path, options_or_handler, maybe_handler)
 end
 
-local function unsupported_websocket(path)
-  error(table.concat({
-    "Meteorite does not support WebSocket routes in the current service-layer release.",
-    "",
-    "Requested path: " .. tostring(path or "<unknown>"),
-    "",
-    "Reason: Meteorite currently compiles request/response HTTP and native IPC graphs; connection-upgrade lifecycle, backpressure, and long-lived stream contracts are not part of the release compiler contract yet.",
-    "",
-    "Use an external WebSocket service/proxy beside the compiled Meteorite server, or expose polling/native IPC messages until WebSocket support is designed.",
-  }, "\n"), 2)
+local WEBSOCKET_DEFAULTS = {
+  max_message_bytes = 1024 * 1024,
+  max_frame_bytes = nil, -- defaults to max_message_bytes
+  ping_interval_ms = 25000,
+  idle_timeout_ms = 60000,
+  send_timeout_ms = 10000,
+  max_connections = 1024,
+}
+
+local function positive_integer(value, name, allow_zero)
+  if type(value) ~= "number" or value ~= math.floor(value) or value < (allow_zero and 0 or 1) then
+    error(("websocket option %s must be a %s integer, got %s"):format(name, allow_zero and "non-negative" or "positive", tostring(value)), 4)
+  end
+  return value
 end
 
-function App:websocket(path, ...)
-  return unsupported_websocket(path)
+--- Normalizes `options.websocket` (all limits explicit in the graph).
+local function websocket_spec(given)
+  given = given or {}
+  if type(given) ~= "table" then error("websocket options must be a table", 3) end
+  for key in pairs(given) do
+    if WEBSOCKET_DEFAULTS[key] == nil and key ~= "max_frame_bytes" then
+      error("unknown websocket option: " .. tostring(key), 3)
+    end
+  end
+  local spec = { enabled = true }
+  for key, default in pairs(WEBSOCKET_DEFAULTS) do
+    spec[key] = given[key] == nil and default or given[key]
+  end
+  spec.max_frame_bytes = given.max_frame_bytes or spec.max_message_bytes
+  positive_integer(spec.max_message_bytes, "max_message_bytes")
+  positive_integer(spec.max_frame_bytes, "max_frame_bytes")
+  positive_integer(spec.ping_interval_ms, "ping_interval_ms", true)
+  positive_integer(spec.idle_timeout_ms, "idle_timeout_ms")
+  positive_integer(spec.send_timeout_ms, "send_timeout_ms")
+  positive_integer(spec.max_connections, "max_connections")
+  if spec.ping_interval_ms > 0 and spec.ping_interval_ms >= spec.idle_timeout_ms then
+    error("websocket ping_interval_ms must be shorter than idle_timeout_ms", 3)
+  end
+  return spec
 end
 
-function App:ws(path, ...)
-  return unsupported_websocket(path)
+--- A WebSocket route: a GET route that upgrades. One handler gets every event:
+--- `ctx.ws.event` is "open", "message" or "close". See docs/websockets.md.
+---@param path string
+---@param options? MeteoriteRouteOptions|MeteoriteHandler `websocket = { ... }` holds the limits
+---@param handler? MeteoriteHandler
+---@return table
+function App:ws(path, options, handler)
+  -- Canonical form: app:ws({ route = "/path", pipeline = ..., websocket = {...} }).
+  if type(path) == "table" and path.route ~= nil then
+    local copy = {}
+    for key, value in pairs(path) do
+      if key ~= "websocket" then copy[key] = value end
+    end
+    local spec = websocket_spec(path.websocket)
+    local declaration = add_route(self, "GET", copy)
+    declaration.websocket = spec
+    declaration.source_form = "websocket"
+    return declaration
+  end
+  if type(path) ~= "string" then
+    error("app:ws(path, options?, handler) takes a path string or a { route = ... } table", 2)
+  end
+  if handler == nil then
+    handler = options
+    options = {}
+  end
+  local copy = {}
+  for key, value in pairs(options or {}) do copy[key] = value end
+  copy.websocket = websocket_spec(copy.websocket)
+  local declaration = add_route(self, "GET", path, copy, handler)
+  declaration.source_form = "websocket"
+  return declaration
+end
+
+--- Alias of app:ws.
+function App:websocket(path, options, handler)
+  return self:ws(path, options, handler)
 end
 
 ---@param name string

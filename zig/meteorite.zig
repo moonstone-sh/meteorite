@@ -38,6 +38,8 @@ pub fn compile(comptime spec: anytype) type {
         const dev_events = @import("server/dev_events.zig");
         const signals = @import("server/signals.zig");
         const http_date = @import("server/http_date.zig");
+        const websocket = @import("server/websocket.zig");
+        const ws_session = @import("server/ws_session.zig");
         const server_static = @import("server/static_files.zig");
         const server_limits = @import("server/request_limits.zig");
         const lua_unavailable = @import("server/lua_runtime_unavailable.zig");
@@ -437,9 +439,155 @@ pub fn compile(comptime spec: anytype) type {
                 try ctx.commitResponse();
                 return true;
             }
+            if (comptime route.websocket.enabled) {
+                try serveWebSocket(route, io, request, captures);
+                return true;
+            }
             if (try executeRouteBody(route, &ctx, allocator, io, request, captures)) return true;
             try ctx.commitResponse();
             return true;
+        }
+
+        /// Sessions running on pool workers (the pool strategy keeps one worker free for HTTP).
+        var pooled_ws_sessions = std.atomic.Value(u32).init(0);
+
+        fn respondUpgradeError(request: *backend.Request, err: websocket.UpgradeError) !void {
+            request.close_after_response = true;
+            if (err == error.UnsupportedVersion) {
+                return backend.respondBytesWithHeaders(request, 426, "text/plain; charset=utf-8", "websocket version 13 required", &.{.{ .name = "sec-websocket-version", .value = "13" }});
+            }
+            return backend.respondText(request, 400, "bad websocket upgrade request");
+        }
+
+        /// Runs a WebSocket route's pipeline for one event, in declaration order,
+        /// as executeRouteBody does for HTTP. A failing stage is logged and its
+        /// error returned: the session closes with 1011 (no HTTP 500 on a socket).
+        fn runWebSocketPipeline(comptime route: graph.Route, ctx: *Context) !void {
+            inline for (route.pipeline) |stage| {
+                runWebSocketStage(route, stage, ctx) catch |err| {
+                    std.debug.print("pipeline stage error route_id={s} route={s} stage_id={s} kind={s} strat={s} event={s} error={s}\n", .{
+                        route.id, route.raw_path, stage.id, @tagName(stage.kind), @tagName(stage.strat), @tagName(ctx.ws_event.kind), @errorName(err),
+                    });
+                    return err;
+                };
+                // A stage that closed the connection (a hook rejecting a message)
+                // ends the pipeline for this event.
+                if (ctx.ws.?.close_sent) return;
+            }
+        }
+
+        fn runWebSocketStage(comptime route: graph.Route, comptime stage: graph.PipelineStage, ctx: *Context) !void {
+            switch (stage.strat) {
+                .inline_lua, .lua => if (stage.kind == .handle) switch (route.handler) {
+                    .inline_lua => |handler| try callLuaHandler(route, handler, ctx),
+                    .lua_file => |handler| try callLuaHandler(route, handler, ctx),
+                    else => {},
+                },
+                .zig => switch (stage.kind) {
+                    .handle => try graph.bindings.callRoute(route.id, ctx),
+                    .transform, .hook => try graph.bindings.callHandlerBySymbol(stage.symbol, ctx),
+                },
+                .rust => {},
+            }
+        }
+
+        /// Upgrades the connection and serves it on this thread until it closes.
+        fn serveWebSocket(comptime route: graph.Route, io: Io, request: *backend.Request, captures: Captures) !void {
+            comptime {
+                if (!@hasField(backend.Request, "stream") or !@hasField(backend.Request, "writer") or !@hasField(backend.Request, "reader"))
+                    @compileError("WebSocket routes need the fast_http backend; route " ++ route.raw_path);
+                // A session holds its connection's thread until it closes; backends
+                // that serve connections one at a time from the accept loop would
+                // stop serving everyone else.
+                if (!backend.threaded_connections and !backend.pooled_connections)
+                    @compileError("WebSocket route " ++ route.raw_path ++ " needs a concurrent backend: -Dbackend=fast_http (threaded_probe or pool); this backend serves one connection at a time");
+                switch (route.handler) {
+                    .inline_lua, .lua_file, .zig_symbol, .zig_file => {},
+                    else => @compileError("WebSocket route " ++ route.raw_path ++ " needs a Lua or Zig handler"),
+                }
+            }
+            const key = websocket.validateUpgrade(.{
+                .is_get = backend.method(request) == .GET,
+                .upgrade = backend.header(request, "upgrade"),
+                .connection = backend.header(request, "connection"),
+                .version = backend.header(request, "sec-websocket-version"),
+                .key = backend.header(request, "sec-websocket-key"),
+            }) catch |err| return respondUpgradeError(request, err);
+
+            const Slots = ws_session.RouteSlots(route.id);
+            if (!Slots.acquire(route.websocket.max_connections)) {
+                request.close_after_response = true;
+                return backend.respondText(request, 503, "too many websocket connections");
+            }
+            defer Slots.release();
+            if (comptime backend.pooled_connections) {
+                const configured: u32 = if (@hasDecl(backend, "configured_workers")) backend.configured_workers else 0;
+                const workers: u32 = if (configured > 0) configured else @intCast(std.Thread.getCpuCount() catch 1);
+                if (pooled_ws_sessions.fetchAdd(1, .acq_rel) + 1 >= workers) {
+                    _ = pooled_ws_sessions.fetchSub(1, .acq_rel);
+                    request.close_after_response = true;
+                    return backend.respondText(request, 503, "websocket capacity of the worker pool reached");
+                }
+            }
+            defer if (comptime backend.pooled_connections) {
+                _ = pooled_ws_sessions.fetchSub(1, .acq_rel);
+            };
+
+            var head_buffer: [256]u8 = undefined;
+            const head = try websocket.writeUpgradeResponse(&head_buffer, key);
+            try request.writer.interface.writeAll(head);
+            try request.writer.interface.flush();
+            request.close_after_response = true;
+
+            // One arena per event, reset each time; the request head stays where it is.
+            const arena_buffer = try std.heap.page_allocator.alloc(u8, route.request_arena_bytes);
+            defer std.heap.page_allocator.free(arena_buffer);
+
+            const Driver = struct {
+                io: Io,
+                request: *backend.Request,
+                captures: Captures,
+                arena_buffer: []u8,
+
+                fn call(ptr: *anyopaque, session: *ws_session.Session, event: ws_session.Event) anyerror!void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    var arena_state = std.heap.FixedBufferAllocator.init(self.arena_buffer);
+                    var ctx = Context{
+                        .allocator = arena_state.allocator(),
+                        .io = self.io,
+                        .request = self.request,
+                        .captures = self.captures,
+                        .route = route,
+                        .ws = session,
+                        .ws_event = event,
+                        // A handler's ordinary response is the reply to a message.
+                        .response_committed = false,
+                    };
+                    if (comptime route.pipeline.len > 0) {
+                        try runWebSocketPipeline(route, &ctx);
+                    } else switch (route.handler) {
+                        .zig_symbol, .zig_file => try graph.bindings.callRoute(route.id, &ctx),
+                        .inline_lua => |handler| try callLuaHandler(route, handler, &ctx),
+                        .lua_file => |handler| try callLuaHandler(route, handler, &ctx),
+                        else => unreachable,
+                    }
+                    if (event.kind == .message and ctx.response_staged and ctx.response_body.len > 0) {
+                        const binary = std.mem.startsWith(u8, ctx.response_content_type, "application/octet-stream");
+                        try session.send(if (binary) .binary else .text, ctx.response_body);
+                    }
+                }
+            };
+            var driver = Driver{ .io = io, .request = request, .captures = captures, .arena_buffer = arena_buffer };
+            var session = ws_session.Session.init(io, request.stream, &request.writer.interface, .{
+                .max_message_bytes = route.websocket.max_message_bytes,
+                .max_frame_bytes = route.websocket.max_frame_bytes,
+                .ping_interval_ms = route.websocket.ping_interval_ms,
+                .idle_timeout_ms = route.websocket.idle_timeout_ms,
+                .send_timeout_ms = route.websocket.send_timeout_ms,
+                .max_connections = route.websocket.max_connections,
+            });
+            const leftover = request.reader.interface.buffered();
+            try session.run(leftover, .{ .ptr = &driver, .call = Driver.call });
         }
 
         const static_response = @import("server/static_response.zig").StaticResponse(graph, backend, server_static, Captures, Io);
@@ -536,6 +684,9 @@ pub fn compile(comptime spec: anytype) type {
             request_id_cache: ?[]const u8 = null,
             state: [32]StateEntry = undefined,
             state_len: usize = 0,
+            /// Set for WebSocket routes while a session runs (see docs/websockets.md).
+            ws: ?*ws_session.Session = null,
+            ws_event: ws_session.Event = .{ .kind = .open },
 
             pub fn method(self: *Context) Method {
                 return backendMethod(backend.method(self.request));
@@ -615,6 +766,49 @@ pub fn compile(comptime spec: anytype) type {
 
             pub fn stateSet(self: *Context, key: []const u8, value: []const u8) !void {
                 try context_request.stateSet(self, key, value);
+            }
+
+            // --- WebSocket (routes declared with app:ws) and topics (any route)
+
+            fn wsOrError(self: *Context) !*ws_session.Session {
+                return self.ws orelse error.NotAWebSocket;
+            }
+
+            pub fn wsSend(self: *Context, kind: websocket.MessageKind, data: []const u8) !void {
+                try (try self.wsOrError()).send(kind, data);
+            }
+
+            pub fn wsClose(self: *Context, code: u16, reason: []const u8) !void {
+                if (!websocket.isValidCloseCode(code)) return error.InvalidCloseCode;
+                (try self.wsOrError()).close(code, reason);
+            }
+
+            pub fn wsSubscribe(self: *Context, topic: []const u8) !void {
+                try (try self.wsOrError()).subscribe(topic);
+            }
+
+            pub fn wsUnsubscribe(self: *Context, topic: []const u8) !void {
+                (try self.wsOrError()).unsubscribe(topic);
+            }
+
+            pub fn wsGet(self: *Context, key: []const u8) ?[]const u8 {
+                const session = self.ws orelse return null;
+                return session.stateGet(key);
+            }
+
+            pub fn wsSet(self: *Context, key: []const u8, value: []const u8) !void {
+                try (try self.wsOrError()).stateSet(key, value);
+            }
+
+            pub fn wsId(self: *Context) u64 {
+                return if (self.ws) |session| session.id else 0;
+            }
+
+            /// Publish to a topic from any handler. Inside a WebSocket route the
+            /// sending connection is skipped.
+            pub fn publish(self: *Context, topic: []const u8, kind: websocket.MessageKind, data: []const u8) !usize {
+                const result = if (self.ws) |session| try session.publish(topic, kind, data) else try ws_session.publish(self.io, topic, kind, data);
+                return result.delivered;
             }
 
             pub fn body(self: *Context) ![]const u8 {
