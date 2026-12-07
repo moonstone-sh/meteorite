@@ -18,7 +18,7 @@ url = "https://github.com/moonstone-sh/meteorite"
 [scripts]
 test-hygiene = "bash tests/repository-hygiene.sh"
 # Inline Zig unit tests of files that need no build.zig modules.
-test-zig-units = "for f in zig/backends/protocol.zig zig/backends/peer_addr.zig zig/server/dev_events.zig zig/server/context_request.zig zig/server/websocket.zig zig/server/ws_hub.zig; do zig test \"$f\" || exit 1; done"
+test-zig-units = "for f in zig/backends/protocol.zig zig/backends/peer_addr.zig zig/server/dev_events.zig zig/server/context_request.zig zig/server/websocket.zig zig/server/ws_hub.zig zig/server/ws_session.zig; do zig test \"$f\" || exit 1; done"
 test-release-gate = "bash tests/release-gate.sh"
 test-basic-service-http = "bash fixtures/tests/basic-service-http.sh"
 bench-lua-bridge = "bash bench/run.sh --mode=lua-bridge \"$@\""
