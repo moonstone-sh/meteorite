@@ -1,5 +1,6 @@
 const std = @import("std");
 const stream_response = @import("stream_response.zig");
+const stream_watch = @import("stream_watch.zig");
 
 pub fn Response(comptime backend: anytype, comptime protocol: anytype, comptime build_info: anytype) type {
     return struct {
@@ -92,9 +93,23 @@ pub fn Response(comptime backend: anytype, comptime protocol: anytype, comptime 
             ctx.stream_open = true;
         }
 
+        /// Watches a stream write on sockets (see stream_watch.zig).
+        fn watchWrite(ctx: anytype, entry: *stream_watch.Entry) void {
+            if (comptime @hasField(@TypeOf(ctx.request.*), "stream")) {
+                stream_watch.begin(ctx.io, entry, ctx.request.stream.socket.handle);
+            }
+        }
+
+        fn unwatchWrite(ctx: anytype, entry: *stream_watch.Entry) void {
+            if (comptime @hasField(@TypeOf(ctx.request.*), "stream")) stream_watch.end(ctx.io, entry);
+        }
+
         pub fn writeChunk(ctx: anytype, chunk: []const u8) !void {
             if (!ctx.stream_open) return error.StreamNotStarted;
             if (ctx.stream_head_only or chunk.len == 0) return;
+            var watch: stream_watch.Entry = undefined;
+            watchWrite(ctx, &watch);
+            defer unwatchWrite(ctx, &watch);
             if (ctx.stream_remaining) |remaining| {
                 if (chunk.len > remaining) return error.StreamLengthExceeded;
                 backend.writeBody(ctx.request, chunk) catch |err| return streamFailed(ctx, err);
@@ -107,6 +122,9 @@ pub fn Response(comptime backend: anytype, comptime protocol: anytype, comptime 
         pub fn endStream(ctx: anytype) !void {
             if (!ctx.stream_open) return error.StreamNotStarted;
             ctx.stream_open = false;
+            var watch: stream_watch.Entry = undefined;
+            watchWrite(ctx, &watch);
+            defer unwatchWrite(ctx, &watch);
             if (ctx.stream_head_only) {
                 // Head of a fixed or chunked stream already sent; no body follows.
                 ctx.request.close_after_response = true;

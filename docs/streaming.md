@@ -19,7 +19,10 @@ default.
   so a slow client slows its producer down; nothing piles up in memory.
 - **Disconnects.** Once the client has gone away, writes return
   `false, "closed"` in Lua (`error.ClientDisconnected` in Zig). Stop
-  producing when you see it. The connection is then closed.
+  producing when you see it. The connection is then closed. A write that
+  is blocked on a client that stopped reading and then hung up fails within
+  about half a second (POSIX): a watchdog shuts the socket down, instead of
+  waiting for TCP's zero-window probes, which can be minutes apart.
 - **The stream ends with the handler.** If the handler returns without
   closing it, Meteorite ends it (terminating chunk, SSE unsubscribed), and
   the handler's return value is ignored.
