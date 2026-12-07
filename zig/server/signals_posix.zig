@@ -160,6 +160,27 @@ fn signalHandler(sig: posix.SIG) callconv(.c) void {
 /// and the flag is then re-checked with no intervening blocking syscall --
 /// the listening socket itself is never shut down or closed to achieve
 /// this, so a real pending connection can never be lost or misdirected.
+/// Waits until one of `listen_fds` (at most 2) can accept and returns its
+/// index, or null when shutdown was requested.
+pub fn waitForAnyAcceptable(listen_fds: []const posix.fd_t) ?usize {
+    if (isShutdownRequested()) return null;
+    var fds: [3]posix.pollfd = undefined;
+    for (listen_fds, 0..) |fd, i| fds[i] = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
+    const count = listen_fds.len;
+    if (wake_read_fd >= 0) fds[count] = .{ .fd = wake_read_fd, .events = posix.POLL.IN, .revents = 0 };
+    const polled = if (wake_read_fd >= 0) count + 1 else count;
+    _ = posix.poll(fds[0..polled], -1) catch return if (isShutdownRequested()) null else 0;
+    if (wake_read_fd >= 0 and fds[count].revents != 0) {
+        raw.drain(wake_read_fd);
+        return null;
+    }
+    if (isShutdownRequested()) return null;
+    for (fds[0..count], 0..) |fd, i| {
+        if (fd.revents != 0) return i;
+    }
+    return 0;
+}
+
 pub fn waitForAcceptable(listen_fd: posix.fd_t) bool {
     if (isShutdownRequested()) return false;
     if (wake_read_fd < 0) return true; // no self-pipe: fall back to the old behavior

@@ -22,6 +22,11 @@ pub fn requestShutdown() void {
 // The finite NT poll timeout bounds idle-console shutdown latency to 100 ms.
 const PollHandle = extern struct { handle: windows.HANDLE, events: u32, status: windows.NTSTATUS };
 const Poll = extern struct { timeout: i64, count: u32, exclusive: u32, handles: [1]PollHandle };
+/// Windows listens on TCP only (no Unix sockets), so one listener.
+pub fn waitForAnyAcceptable(sockets: []const std.Io.net.Socket.Handle) ?usize {
+    return if (waitForAcceptable(sockets[0])) 0 else null;
+}
+
 pub fn waitForAcceptable(socket: std.Io.net.Socket.Handle) bool {
     var event: windows.HANDLE = undefined;
     if (windows.ntdll.NtCreateEvent(&event, @bitCast(@as(u32, 0x1f0003)), null, .Synchronization, .FALSE) != .SUCCESS) {

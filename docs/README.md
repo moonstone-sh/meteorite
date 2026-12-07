@@ -15,6 +15,7 @@ historical archive material.
 - `websockets.md` — WebSocket routes (`app:ws`), the `ctx.ws` API, topics and `ctx:publish`, limits, heartbeats and backend support.
 - `streaming.md` — streamed responses (`ctx:stream`, `ctx:send_file`), Server-Sent Events (`ctx:sse`), disconnects and backpressure.
 - `event-loop.md` — the `event_loop` connection strategy: how it works, choosing a strategy, measurements.
+- `unix-socket.md` — `fast_http` on a Unix-domain socket alongside (or instead of) TCP; `ctx:peer()` for local clients.
 - `multipart.md` — multipart uploads (`multipart = {...}` routes, `ctx:form()`): limits, temp files, errors.
 - `typed-route-contexts.md` — how route handlers get a specific `c` type in the editor, the `.luarc.json` prerequisite, and why no LuaLS plugin is needed.
 - `release-compiler-contract.md` — release compiler contract, validation gates, and implementation checklist.

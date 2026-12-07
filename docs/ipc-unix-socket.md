@@ -9,6 +9,8 @@ Meteorite now has two Unix-socket backends with intentionally different semantic
 
 Use `ipc_unixsocket` for local IPC/message APIs. Use `ipc_unixsocket_http` when you need existing HTTP routes to remain HTTP-compatible while moving the listener from TCP to a Unix socket.
 
+Both serve one connection at a time. For concurrent local clients, WebSockets or SSE over a socket, use `fast_http` with `unix_socket` instead (docs/unix-socket.md).
+
 ## Backend Selection
 
 CLI build selection:

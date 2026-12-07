@@ -609,6 +609,43 @@ function route.normalize_app(app, opts)
       listen[key] = name
     end
   end
+  -- fast_http only (checked by the emitter): a Unix-domain socket alongside
+  -- or instead of TCP (docs/unix-socket.md).
+  local unix_socket = app.options and app.options.unix_socket
+  if unix_socket ~= nil then
+    if type(unix_socket) ~= "table" then
+      error("meteorite: unix_socket must be a table { path = ..., path_env = ..., mode = ... }", 0)
+    end
+    for key in pairs(unix_socket) do
+      if key ~= "path" and key ~= "path_env" and key ~= "mode" then
+        error("meteorite: unix_socket." .. tostring(key) .. " is not an option (path, path_env, mode)", 0)
+      end
+    end
+    local path, path_env, mode = unix_socket.path, unix_socket.path_env, unix_socket.mode or "0600"
+    if path == nil and path_env == nil then
+      error("meteorite: unix_socket needs a path or a path_env", 0)
+    end
+    if path ~= nil and (type(path) ~= "string" or path:sub(1, 1) ~= "/" or #path > 107) then
+      error("meteorite: unix_socket.path must be an absolute path of at most 107 bytes, got " .. tostring(path), 0)
+    end
+    if path_env ~= nil and (type(path_env) ~= "string" or not path_env:match("^[%a_][%w_]*$")) then
+      error("meteorite: unix_socket.path_env must be an environment variable name, got " .. tostring(path_env), 0)
+    end
+    if type(mode) ~= "string" or not mode:match("^0?[0-7][0-7][0-7]$") then
+      error('meteorite: unix_socket.mode must be octal permissions such as "0600", got ' .. tostring(mode), 0)
+    end
+    listen.unix_path = path or ""
+    listen.unix_path_env = path_env
+    listen.unix_mode = mode
+  end
+  local tcp = app.options and app.options.tcp
+  if tcp ~= nil then
+    if type(tcp) ~= "boolean" then error("meteorite: tcp must be a boolean", 0) end
+    if tcp == false and unix_socket == nil then
+      error("meteorite: tcp = false needs a unix_socket to listen on", 0)
+    end
+    listen.tcp = tcp
+  end
   local trailing_slash = (app.options and app.options.trailing_slash) or "default"
   local plugins = {}
   local plugin_seen = {}

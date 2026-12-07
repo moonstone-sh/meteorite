@@ -3,3 +3,4 @@ pub const installHandlers = platform.installHandlers;
 pub const isShutdownRequested = platform.isShutdownRequested;
 pub const requestShutdown = platform.requestShutdown;
 pub const waitForAcceptable = platform.waitForAcceptable;
+pub const waitForAnyAcceptable = platform.waitForAnyAcceptable;

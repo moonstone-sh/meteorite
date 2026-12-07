@@ -101,6 +101,11 @@ fn applyListenEnv(declared: ListenConfig, env: *const std.process.Environ.Map) !
             if (raw.len > 0) config.host = raw;
         }
     }
+    if (config.unix_path_env.len > 0) {
+        if (env.get(config.unix_path_env)) |raw| {
+            if (raw.len > 0) config.unix_path = raw;
+        }
+    }
     return config;
 }
 

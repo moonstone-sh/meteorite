@@ -344,6 +344,16 @@ function emitter.emit(app, opts)
   local backend = opts.backend or "fast_http"
   fs.mkdir_p(output)
   local graph = app:normalize({ mode = mode })
+  local listen = graph.listen or {}
+  if (listen.unix_path ~= nil or listen.tcp == false) and backend ~= "fast_http" then
+    error(table.concat({
+      "backend-incompatible listen options",
+      "",
+      "backend: " .. tostring(backend),
+      "",
+      "hint: unix_socket and tcp = false need the fast_http backend; ipc_unixsocket and ipc_unixsocket_http take their socket from --unix-socket-path. See docs/unix-socket.md.",
+    }, "\n"), 0)
+  end
   if backend == "ipc_unixsocket" then
     for _, route in ipairs(graph.routes) do
       if route.multipart then

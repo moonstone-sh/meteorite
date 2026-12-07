@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const proto = @import("meteorite_protocol");
 const http_date = @import("../server/http_date.zig");
 const peer_addr = @import("peer_addr.zig");
+const unix_listen = @import("unix_listen.zig");
 const event_poller = @import("../server/event_poller.zig");
 
 pub const name = "fast_http";
@@ -66,15 +67,26 @@ pub fn resetAuditCounters() void {
 pub const ListenConfig = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
+    /// Listen on host:port. False needs `unix_path`.
+    tcp: bool = true,
+    /// Also (or only) listen on this Unix-domain socket (docs/unix-socket.md).
+    unix_path: []const u8 = "",
+    unix_mode: []const u8 = "0600",
     io: Io,
 };
 
+/// One or two listeners: TCP and/or a Unix-domain socket, serving the same
+/// routes. `inner` is the first of them.
 pub const Server = struct {
     io: Io,
     inner: Io.net.Server,
+    inner_is_unix: bool = false,
+    unix: ?Io.net.Server = null,
+    unix_path: []const u8 = "",
 
     pub fn deinit(self: *Server) void {
-        self.inner.deinit(self.io);
+        if (self.inner_is_unix) unix_listen.close(self.io, &self.inner, self.unix_path) else self.inner.deinit(self.io);
+        if (self.unix) |*listener| unix_listen.close(self.io, listener, self.unix_path);
     }
 };
 
@@ -108,6 +120,9 @@ pub const Request = struct {
     /// Request copyable (it is moved into the thread box / pool queue).
     remote_addr_storage: peer_addr.Storage = undefined,
     remote_addr_len: u8 = 0,
+    /// Set for connections over the Unix socket (where the platform reports
+    /// credentials); null over TCP.
+    peer: ?proto.Peer = null,
 
     pub fn close(self: *Request, io: Io) void {
         if (!self.closed) {
@@ -119,19 +134,60 @@ pub const Request = struct {
 };
 
 pub fn listen(config: ListenConfig) !Server {
+    const unix_options: unix_listen.Options = .{ .path = config.unix_path, .mode = config.unix_mode };
+    if (!config.tcp) {
+        if (config.unix_path.len == 0) return error.NoListener;
+        return .{ .io = config.io, .inner = try unix_listen.listen(config.io, unix_options), .inner_is_unix = true, .unix_path = config.unix_path };
+    }
     const address = Io.net.IpAddress.parse(config.host, config.port) catch unreachable;
-    return .{
+    var server: Server = .{
         .io = config.io,
         .inner = try address.listen(config.io, .{ .reuse_address = true }),
     };
+    if (config.unix_path.len > 0) {
+        server.unix = unix_listen.listen(config.io, unix_options) catch |err| {
+            server.inner.deinit(config.io);
+            return err;
+        };
+        server.unix_path = config.unix_path;
+    }
+    return server;
+}
+
+/// The listening descriptors, for the accept loop to poll.
+pub fn listenerFds(server: *const Server, out: *[2]Io.net.Socket.Handle) []const Io.net.Socket.Handle {
+    out[0] = server.inner.socket.handle;
+    if (server.unix) |listener| {
+        out[1] = listener.socket.handle;
+        return out[0..2];
+    }
+    return out[0..1];
 }
 
 pub fn accept(server: *Server, req: *Request) !void {
-    req.* = Request{ .stream = try server.inner.accept(server.io) };
+    return acceptFrom(server, req, 0);
+}
+
+/// Accepts from listener `index` of `listenerFds`.
+pub fn acceptFrom(server: *Server, req: *Request, index: usize) !void {
+    const from_unix = if (index == 0) server.inner_is_unix else true;
+    const listener = if (index == 0) &server.inner else &server.unix.?;
+    req.* = Request{ .stream = try listener.accept(server.io) };
     proto.inc(&counters.total_connections);
-    peer_addr.capture(req.stream, &req.remote_addr_storage, &req.remote_addr_len);
+    if (from_unix) {
+        if (unix_listen.peerCredentials(req.stream)) |credentials| {
+            req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
+        }
+    } else {
+        peer_addr.capture(req.stream, &req.remote_addr_storage, &req.remote_addr_len);
+    }
     req.reader = req.stream.reader(server.io, &req.recv_buffer);
     req.writer = req.stream.writer(server.io, &req.send_buffer);
+}
+
+/// The peer's credentials over the Unix socket; null over TCP.
+pub fn peer(req: *Request) ?proto.Peer {
+    return req.peer;
 }
 
 /// Connected peer's address, or null when it could not be determined.
@@ -146,16 +202,17 @@ pub const Parked = struct {
     stream: Io.net.Stream,
     remote_addr_storage: peer_addr.Storage = undefined,
     remote_addr_len: u8 = 0,
+    peer: ?proto.Peer = null,
     request_count: u64 = 0,
 };
 
 pub fn park(req: *const Request) Parked {
-    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .request_count = req.request_count };
+    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .peer = req.peer, .request_count = req.request_count };
 }
 
 /// Sets `req` up to serve a parked connection.
 pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
-    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .request_count = parked.request_count };
+    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .peer = parked.peer, .request_count = parked.request_count };
     rebind(req, io);
 }
 
