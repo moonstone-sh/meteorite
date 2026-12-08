@@ -146,8 +146,13 @@ pub fn events(ctx: anytype) !void {
 | `fast_http` (`threaded_probe`, default) | yes | yes; one thread per stream |
 | `fast_http` (`pool`) | yes | yes; long-lived streams share the pool's `workers - 1` cap with WebSockets (`503` past it) |
 | `fast_http` (`event_loop`) | yes | yes; a stream keeps its worker, under the same `workers - 1` cap (WebSockets do not count: they are parked) |
-| `std_http`, `ipc_unixsocket_http` | yes | no: they serve one connection at a time (`error.SseNeedsConcurrentBackend`) |
+| `ipc_unixsocket_http` | as `fast_http` (it is `fast_http` on a Unix socket) | as `fast_http` |
+| `std_http` | yes | no: it serves one connection at a time (`error.SseNeedsConcurrentBackend`) |
 | `ipc_unixsocket` | no (`StreamingUnsupported`) | no |
+
+The read and idle timeouts of the concurrent backends (docs/deployment.md)
+bound reading a request, not writing a response: a stream or an SSE response
+that runs (or stays quiet) longer than them is not cut.
 
 ## Testing
 

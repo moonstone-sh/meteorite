@@ -215,26 +215,10 @@ local function plugin_descriptor(plugin)
   }
 end
 
-local function backend_capabilities(backend)
-  local is_native_ipc = backend == "ipc_unixsocket"
-  return {
-    http_headers = not is_native_ipc,
-    cookies = not is_native_ipc,
-    cors = not is_native_ipc,
-    redirects = not is_native_ipc,
-    ipc_metadata = is_native_ipc,
-    peer_credentials = false,
-    static_files = not is_native_ipc,
-  }
-end
-
-local function backend_transport(backend)
-  return (backend == "ipc_unixsocket" or backend == "ipc_unixsocket_http") and "unix" or "tcp"
-end
-
-local function backend_protocol(backend)
-  return backend == "ipc_unixsocket" and "meteorite.ipc.v0" or "http/1.1"
-end
+local backends = require("core.backends")
+local backend_capabilities = backends.capabilities
+local backend_transport = backends.transport
+local backend_protocol = backends.protocol
 
 local function build_partitions(graph, routes_text, graph_hash, mode, backend)
   local routes = {}
@@ -352,6 +336,15 @@ function emitter.emit(app, opts)
       "backend: " .. tostring(backend),
       "",
       "hint: unix_socket and tcp = false need the fast_http backend; ipc_unixsocket and ipc_unixsocket_http take their socket from --unix-socket-path. See docs/unix-socket.md.",
+    }, "\n"), 0)
+  end
+  if (listen.read_timeout_ms ~= nil or listen.idle_timeout_ms ~= nil) and backend == "std_http" then
+    error(table.concat({
+      "backend-incompatible listen options",
+      "",
+      "backend: std_http",
+      "",
+      "hint: read_timeout_ms and idle_timeout_ms apply to fast_http, ipc_unixsocket_http and ipc_unixsocket; std_http has one read timeout, -Dstd-http-timeout-ms. See docs/deployment.md.",
     }, "\n"), 0)
   end
   if backend == "ipc_unixsocket" then

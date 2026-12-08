@@ -2,6 +2,8 @@
 
 Purpose: make `ipc_unixsocket_http` the HTTP-compatible Unix domain socket backend. It is real HTTP/1.1 over a Unix socket, not Meteorite IPC frames.
 
+Annotation (0.9.0): the separate sequential implementation is retired. `ipc_unixsocket_http` is now `fast_http` with `tcp = false` and the socket from `-Dunix-socket-path` / `-Dunix-socket-mode`, so it serves clients concurrently and gains streams, SSE and WebSockets. See `docs/ipc-unix-socket.md`.
+
 Last reviewed: 2026-07-11
 
 ## Architecture Principle

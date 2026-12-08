@@ -65,14 +65,13 @@ else if (std.mem.eql(u8, build_info.hybrid_profile, "single_owner"))
 else
     bridge.HybridLuaRuntime;
 
-const SelectedBackend = if (std.mem.eql(u8, build_info.backend, "fast_http"))
+// ipc_unixsocket_http is fast_http on the Unix socket only (fast_http.unix_alias).
+const SelectedBackend = if (std.mem.eql(u8, build_info.backend, "fast_http") or std.mem.eql(u8, build_info.backend, "ipc_unixsocket_http"))
     meteorite.backends.fast_http
 else if (std.mem.eql(u8, build_info.backend, "std_http"))
     meteorite.backends.std_http
 else if (std.mem.eql(u8, build_info.backend, "ipc_unixsocket"))
     meteorite.backends.unix_socket
-else if (std.mem.eql(u8, build_info.backend, "ipc_unixsocket_http"))
-    meteorite.backends.unix_socket_http
 else
     @compileError("unsupported Meteorite backend; expected ipc_unixsocket, ipc_unixsocket_http, std_http, or fast_http");
 

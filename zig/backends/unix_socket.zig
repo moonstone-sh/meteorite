@@ -1,17 +1,35 @@
 const std = @import("std");
 const Io = std.Io;
-const builtin = @import("builtin");
 const proto = @import("meteorite_protocol");
 const ipc = @import("ipc_protocol.zig");
+const build_options = @import("build_options");
+const event_poller = @import("../server/event_poller.zig");
+const unix_listen = @import("unix_listen.zig");
+const read_timeout = @import("read_timeout.zig");
 
 pub const name = "ipc_unixsocket";
-pub const connection_strategy = "unix_socket_single_connection_loop";
-pub const bounded = false;
+/// Connections are served by the event loop (docs/event-loop.md): a client
+/// that is connected but sends nothing holds no worker. Where the OS has no
+/// epoll or kqueue it runs as a pool. Workers and queue follow
+/// -Dfast-http-workers / -Dfast-http-queue.
+pub const event_loop_connections = event_poller.supported;
+pub const pooled_connections = !event_poller.supported;
 pub const threaded_connections = false;
-pub const pooled_connections = false;
-pub const configured_workers: u16 = 0;
-pub const queue_limit: usize = 0;
-pub const supports_peer_credentials = builtin.os.tag == .linux or builtin.os.tag == .macos;
+pub const connection_strategy = if (event_loop_connections) "ipc_unixsocket_event_loop" else "ipc_unixsocket_pool";
+pub const bounded = true;
+pub const configured_workers: u16 = build_options.fast_http_workers;
+pub const queue_limit: usize = build_options.fast_http_queue;
+
+/// Read and idle timeouts (zig/backends/read_timeout.zig), as for fast_http:
+/// a frame must arrive whole within `read_ms` of its first byte, and a
+/// connection with no frame under way is closed after `idle_ms`.
+pub var timeouts: read_timeout.Timeouts = .{
+    .read_ms = build_options.fast_http_read_timeout_ms,
+    .idle_ms = build_options.fast_http_idle_timeout_ms,
+};
+const timed = read_timeout.Timed(Request, &timeouts);
+pub const timedOut = timed.timedOut;
+pub const supports_peer_credentials = unix_listen.supports_peer_credentials;
 
 pub const Method = proto.Method;
 pub const Header = proto.Header;
@@ -70,13 +88,10 @@ pub const Server = struct {
     io: Io,
     inner: Io.net.Server,
     path: []const u8,
-    cleanup_socket: bool,
 
+    /// Closes the listener and removes its socket file.
     pub fn deinit(self: *Server) void {
-        self.inner.deinit(self.io);
-        if (self.cleanup_socket) {
-            Io.Dir.deleteFileAbsolute(self.io, self.path) catch {};
-        }
+        unix_listen.close(self.io, &self.inner, self.path);
     }
 };
 
@@ -101,6 +116,7 @@ pub const Request = struct {
     /// No remote_addr counterpart: a Unix socket peer has no IP to report. Peer
     /// identity here stays the existing `peer` credentials field.
     status_code: u16 = 0,
+    timeout: read_timeout.State = .{},
 
     pub fn close(self: *Request, io: Io) void {
         if (self.frame_buffer.len > 0) {
@@ -115,60 +131,25 @@ pub const Request = struct {
     }
 };
 
-fn validateSocketPath(socket_path: []const u8) !void {
-    if (socket_path.len == 0) return error.EmptySocketPath;
-    if (socket_path[0] != '/') return error.RelativeSocketPath;
-    if (std.mem.indexOfScalar(u8, socket_path, 0) != null) return error.InvalidSocketPath;
-    if (socket_path.len > Io.net.UnixAddress.max_len) return error.NameTooLong;
-}
-
-fn parseMode(mode: []const u8) !std.c.mode_t {
-    var text = mode;
-    if (text.len == 4 and text[0] == '0') text = text[1..];
-    if (text.len != 3) return error.InvalidSocketMode;
-    return @intCast(try std.fmt.parseInt(u16, text, 8));
-}
-
-fn unlinkStaleSocket(io: Io, socket_path: []const u8, enabled: bool) !void {
-    if (!enabled) return;
-    const stat = Io.Dir.statFile(Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    if (stat.kind != .unix_domain_socket) return error.StalePathIsNotSocket;
-    try Io.Dir.deleteFileAbsolute(io, socket_path);
-}
-
-fn chmodSocket(socket_path: []const u8, mode: []const u8) !void {
-    if (!builtin.link_libc) return;
-    const parsed = try parseMode(mode);
-    var path_z: [Io.net.UnixAddress.max_len + 1:0]u8 = undefined;
-    @memcpy(path_z[0..socket_path.len], socket_path);
-    path_z[socket_path.len] = 0;
-    if (std.c.chmod(&path_z, parsed) != 0) return error.ChmodFailed;
-}
-
+/// Binds through unix_listen: the path is validated, a stale socket is
+/// replaced but a live one (another server) is refused with AddressInUse and
+/// any other file with StalePathIsNotSocket, and the socket is created with
+/// at most `mode`'s permissions.
 pub fn listen(config: ListenConfig) !Server {
-    try validateSocketPath(config.path);
-    try unlinkStaleSocket(config.io, config.path, config.unlink_stale);
-    const address = try Io.net.UnixAddress.init(config.path);
-    var server = Server{
+    return .{
         .io = config.io,
-        .inner = try address.listen(config.io, .{}),
+        .inner = try unix_listen.listen(config.io, .{ .path = config.path, .mode = config.mode, .unlink_stale = config.unlink_stale }),
         .path = config.path,
-        .cleanup_socket = true,
     };
-    errdefer server.deinit();
-    try chmodSocket(config.path, config.mode);
-    return server;
 }
 
 pub fn accept(server: *Server, req: *Request) !void {
     req.* = Request{ .stream = try server.inner.accept(server.io) };
     proto.inc(&counters.total_connections);
-    req.peer = readPeerCredentials(req.stream) catch null;
-    req.reader = req.stream.reader(server.io, &req.recv_buffer);
-    req.writer = req.stream.writer(server.io, &req.send_buffer);
+    if (unix_listen.peerCredentials(req.stream)) |credentials| {
+        req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
+    }
+    rebind(req, server.io);
 }
 
 pub fn peer(req: *Request) ?proto.Peer {
@@ -176,17 +157,7 @@ pub fn peer(req: *Request) ?proto.Peer {
 }
 
 pub fn peerAuthorized(req: *Request, allow_uid: []const u8, allow_gid: []const u8) bool {
-    if (allow_uid.len == 0 and allow_gid.len == 0) return req.peer != null;
-    const identity = req.peer orelse return false;
-    if (allow_uid.len > 0) {
-        const allowed = std.fmt.parseInt(u32, allow_uid, 10) catch return false;
-        if (identity.uid != allowed) return false;
-    }
-    if (allow_gid.len > 0) {
-        const allowed = std.fmt.parseInt(u32, allow_gid, 10) catch return false;
-        if (identity.gid != allowed) return false;
-    }
-    return true;
+    return proto.peerAllowed(req.peer, allow_uid, allow_gid);
 }
 
 pub fn unauthorizedPeer(req: *Request) void {
@@ -196,8 +167,39 @@ pub fn unauthorizedPeer(req: *Request) void {
     };
 }
 
+/// What a connection parked by the event loop keeps between frames: no
+/// buffers (it is parked only when nothing is buffered).
+pub const Parked = struct {
+    stream: Io.net.Stream,
+    peer: ?proto.Peer = null,
+    request_count: u64 = 0,
+};
+
+/// Parks the connection and frees the last request's frame.
+pub fn park(req: *Request) Parked {
+    if (req.frame_buffer.len > 0) {
+        std.heap.smp_allocator.free(req.frame_buffer);
+        req.frame_buffer = &.{};
+    }
+    return .{ .stream = req.stream, .peer = req.peer, .request_count = req.request_count };
+}
+
+/// Sets `req` up to serve a parked connection.
+pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
+    req.* = Request{ .stream = parked.stream, .peer = parked.peer, .request_count = parked.request_count };
+    rebind(req, io);
+    // The event loop unparks a connection when it became readable.
+    timed.readable(req);
+}
+
+/// Bytes received and not handled yet (pipelined frames).
+pub fn hasBuffered(req: *Request) bool {
+    return req.reader.interface.bufferedLen() > 0;
+}
+
 pub fn rebind(req: *Request, io: Io) void {
     req.reader = req.stream.reader(io, &req.recv_buffer);
+    timed.install(req);
     req.writer = req.stream.writer(io, &req.send_buffer);
 }
 
@@ -212,6 +214,8 @@ pub fn receiveHead(req: *Request) !void {
     req.request_id = 0;
     req.target_value = "";
 
+    timed.beginHead(req);
+    defer timed.endHead(req);
     var len_prefix: [4]u8 = undefined;
     req.reader.interface.readSliceAll(&len_prefix) catch |err| switch (err) {
         error.ReadFailed, error.EndOfStream => {
@@ -229,6 +233,8 @@ pub fn receiveHead(req: *Request) !void {
     req.frame_buffer = try std.heap.smp_allocator.alloc(u8, total_len);
     @memcpy(req.frame_buffer[0..4], &len_prefix);
     req.reader.interface.readSliceAll(req.frame_buffer[4..]) catch {
+        // Out of time: close without an answer.
+        if (timed.timedOut(req)) return error.HttpConnectionClosing;
         proto.inc(&counters.malformed_frames);
         proto.inc(&counters.early_closes);
         return error.BadRequest;
@@ -391,42 +397,6 @@ pub fn endFixed(req: *Request) !void {
 pub fn endStream(req: *Request) !void {
     _ = req;
     return error.StreamingUnsupported;
-}
-
-fn readPeerCredentials(stream: Io.net.Stream) !?proto.Peer {
-    if (!supports_peer_credentials) return null;
-    if (!builtin.link_libc) return null;
-    const fd = stream.socket.handle;
-    return switch (builtin.os.tag) {
-        .linux => try readLinuxPeerCredentials(fd),
-        .macos => try readDarwinPeerCredentials(fd),
-        else => null,
-    };
-}
-
-fn readLinuxPeerCredentials(fd: std.posix.fd_t) !proto.Peer {
-    const UCred = extern struct {
-        pid: std.c.pid_t,
-        uid: std.c.uid_t,
-        gid: std.c.gid_t,
-    };
-    var credentials: UCred = undefined;
-    var len: std.c.socklen_t = @sizeOf(UCred);
-    if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &credentials, &len) != 0) return error.PeerCredentialsUnavailable;
-    return .{
-        .uid = @intCast(credentials.uid),
-        .gid = @intCast(credentials.gid),
-        .pid = if (credentials.pid >= 0) @intCast(credentials.pid) else null,
-    };
-}
-
-extern "c" fn getpeereid(fd: std.c.fd_t, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
-
-fn readDarwinPeerCredentials(fd: std.posix.fd_t) !proto.Peer {
-    var uid: std.c.uid_t = undefined;
-    var gid: std.c.gid_t = undefined;
-    if (getpeereid(fd, &uid, &gid) != 0) return error.PeerCredentialsUnavailable;
-    return .{ .uid = @intCast(uid), .gid = @intCast(gid), .pid = null };
 }
 
 fn ipcMetadataName(header_name: []const u8) []const u8 {

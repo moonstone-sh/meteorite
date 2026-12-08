@@ -1,11 +1,24 @@
 const std = @import("std");
 const Io = std.Io;
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const proto = @import("meteorite_protocol");
 const http_date = @import("../server/http_date.zig");
 const peer_addr = @import("peer_addr.zig");
 
 pub const name = "std_http";
+/// One connection at a time: a reference backend, not for exposed servers
+/// (use fast_http). `read_timeout_ms` bounds how long one client holds the
+/// others up.
 pub const connection_strategy = "std_http_single_connection_loop";
+/// How long a read waits for the client (-Dstd-http-timeout-ms, default
+/// 10000; 0 waits forever). A whole request head must arrive within it,
+/// counted from when the server starts waiting for the request (so it is also
+/// the keep-alive idle timeout), and each body read waits at most this long.
+/// A connection that runs out of time is closed without a response. Not
+/// applied on Windows.
+pub const read_timeout_ms: u32 = build_options.std_http_timeout_ms;
+pub const read_timeout_enabled = read_timeout_ms > 0 and builtin.os.tag != .windows;
 pub const bounded = true;
 pub const threaded_connections = false;
 pub const pooled_connections = false;
@@ -91,6 +104,12 @@ pub const Request = struct {
     /// Request copyable (it is moved into the thread box / pool queue).
     remote_addr_storage: peer_addr.Storage = undefined,
     remote_addr_len: u8 = 0,
+    /// The stream reader's own vtable, wrapped by `timed_vtable`.
+    base_vtable: *const Io.Reader.VTable = undefined,
+    /// Set while a request head is read: reads give up at this time.
+    head_deadline: ?Io.Timestamp = null,
+    /// A read ran out of time: later reads fail at once.
+    timed_out: bool = false,
 
     pub fn close(self: *Request, io: Io) void {
         if (!self.closed) {
@@ -114,6 +133,7 @@ pub fn accept(server: *Server, req: *Request) !void {
     proto.inc(&counters.total_connections);
     peer_addr.capture(req.stream, &req.remote_addr_storage, &req.remote_addr_len);
     req.reader = req.stream.reader(server.io, &req.recv_buffer);
+    installTimeout(req);
     req.writer = req.stream.writer(server.io, &req.send_buffer);
     req.server = std.http.Server.init(&req.reader.interface, &req.writer.interface);
 }
@@ -126,12 +146,64 @@ pub fn remoteAddr(req: *Request) ?[]const u8 {
 
 pub fn rebind(req: *Request, io: Io) void {
     req.reader = req.stream.reader(io, &req.recv_buffer);
+    req.timed_out = false;
+    installTimeout(req);
     req.writer = req.stream.writer(io, &req.send_buffer);
     req.server = std.http.Server.init(&req.reader.interface, &req.writer.interface);
     req.target_value = "";
 }
 
+/// Reads of `req.reader` first wait, bounded, for the socket to be readable.
+fn installTimeout(req: *Request) void {
+    if (comptime !read_timeout_enabled) return;
+    req.base_vtable = req.reader.interface.vtable;
+    req.reader.interface.vtable = &timed_vtable;
+}
+
+const timed_vtable: Io.Reader.VTable = .{ .stream = timedStream, .readVec = timedReadVec };
+
+fn timedRequest(r: *Io.Reader) *Request {
+    const stream_reader: *Io.net.Stream.Reader = @alignCast(@fieldParentPtr("interface", r));
+    return @alignCast(@fieldParentPtr("reader", stream_reader));
+}
+
+fn timedStream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+    const req = timedRequest(r);
+    try waitReadable(req);
+    return req.base_vtable.stream(r, w, limit);
+}
+
+fn timedReadVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+    const req = timedRequest(r);
+    try waitReadable(req);
+    return req.base_vtable.readVec(r, data);
+}
+
+/// Waits until the client sent something, the head deadline, or
+/// `read_timeout_ms`. Out of time: error.ReadFailed with `reader.err` set to
+/// error.Timeout, which closes the connection.
+fn waitReadable(req: *Request) error{ReadFailed}!void {
+    if (req.timed_out) return error.ReadFailed;
+    var wait_ms: i64 = read_timeout_ms;
+    if (req.head_deadline) |deadline| {
+        const left = Io.Timestamp.now(req.reader.io, .awake).durationTo(deadline).toMilliseconds();
+        wait_ms = std.math.clamp(left, 0, read_timeout_ms);
+    }
+    var fds = [_]std.posix.pollfd{.{ .fd = req.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    // A failed poll leaves the outcome to the read itself.
+    const ready = std.posix.poll(&fds, @intCast(wait_ms)) catch return;
+    if (ready > 0) return;
+    req.reader.err = error.Timeout;
+    req.timed_out = true;
+    req.close_after_response = true;
+    return error.ReadFailed;
+}
+
 pub fn receiveHead(req: *Request) !void {
+    if (comptime read_timeout_enabled) {
+        req.head_deadline = Io.Timestamp.now(req.reader.io, .awake).addDuration(.fromMilliseconds(read_timeout_ms));
+    }
+    defer req.head_deadline = null;
     req.inner = try req.server.receiveHead();
     const request_target = req.inner.head.target;
     if (request_target.len == 0 or request_target.len > 4095) return error.BadRequest;

@@ -26,9 +26,21 @@ pub const Options = struct {
     lua_root: []const u8 = ".moonstone/env/libexec/lua",
     hybrid_profile: []const u8 = "default",
     backend: []const u8 = "fast_http",
-    fast_http_strategy: []const u8 = "threaded_probe",
+    /// threaded_probe, pool or event_loop. Null: the backend's default,
+    /// `event_loop` for ipc_unixsocket_http (measured in
+    /// docs/ipc-unix-socket.md), `threaded_probe` for fast_http.
+    fast_http_strategy: ?[]const u8 = null,
     fast_http_workers: u16 = 0,
     fast_http_queue: u16 = 1024,
+    /// std_http: how long a read waits for the client (0: forever).
+    std_http_timeout_ms: u32 = 10000,
+    /// fast_http, ipc_unixsocket_http, ipc_unixsocket: a started request head
+    /// or frame must arrive within this; each body read waits at most this
+    /// long (0: no limit). zig/backends/read_timeout.zig.
+    fast_http_read_timeout_ms: u32 = 10000,
+    /// The same backends: a connection with no request under way is closed
+    /// after this (0: never).
+    fast_http_idle_timeout_ms: u32 = 5000,
     benchmark_instrumentation: bool = false,
     unix_socket_path: []const u8 = "/tmp/meteorite.sock",
     unix_socket_mode: []const u8 = "0660",
@@ -40,6 +52,45 @@ pub const Options = struct {
     dev_events_path: []const u8 = "",
     native: NativeOptions = .{},
 };
+
+/// What a backend is (transport, wire protocol, capabilities). The values
+/// live in backends/backends.zon, which src/core/backends.lua reads too.
+pub const BackendFacts = struct {
+    transport: []const u8,
+    protocol: []const u8,
+    http_headers: bool,
+    cookies: bool,
+    cors: bool,
+    redirects: bool,
+    ipc_metadata: bool,
+    peer_credentials: bool,
+    static_files: bool,
+};
+
+pub const backend_facts: struct {
+    std_http: BackendFacts,
+    fast_http: BackendFacts,
+    ipc_unixsocket_http: BackendFacts,
+    ipc_unixsocket: BackendFacts,
+} = @import("backends/backends.zon");
+
+/// The facts of a backend by name, or null for an unknown one.
+pub fn backendFacts(name: []const u8) ?BackendFacts {
+    inline for (@typeInfo(@TypeOf(backend_facts)).@"struct".fields) |field| {
+        if (std.mem.eql(u8, name, field.name)) return @field(backend_facts, field.name);
+    }
+    return null;
+}
+
+/// The fast_http strategy a backend gets without -Dfast-http-strategy.
+pub fn defaultStrategy(backend: []const u8) []const u8 {
+    return if (std.mem.eql(u8, backend, "ipc_unixsocket_http")) "event_loop" else "threaded_probe";
+}
+
+test defaultStrategy {
+    try std.testing.expectEqualStrings("event_loop", defaultStrategy("ipc_unixsocket_http"));
+    try std.testing.expectEqualStrings("threaded_probe", defaultStrategy("fast_http"));
+}
 
 pub const Service = struct {
     executable: *std.Build.Step.Compile,
@@ -137,7 +188,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
     const lua_root = options.lua_root;
     const hybrid_profile = options.hybrid_profile;
     const backend = options.backend;
-    const fast_http_strategy = options.fast_http_strategy;
+    const fast_http_strategy = options.fast_http_strategy orelse defaultStrategy(backend);
     const fast_http_workers = options.fast_http_workers;
     const fast_http_queue = options.fast_http_queue;
     const benchmark_instrumentation = options.benchmark_instrumentation;
@@ -149,9 +200,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
     const peer_allow_gid = options.peer_allow_gid;
     const router_dispatch = options.router_dispatch;
     const dev_events_path = options.dev_events_path;
-    if (!std.mem.eql(u8, backend, "ipc_unixsocket") and !std.mem.eql(u8, backend, "ipc_unixsocket_http") and !std.mem.eql(u8, backend, "std_http") and !std.mem.eql(u8, backend, "fast_http")) {
+    const facts = backendFacts(backend) orelse
         std.debug.panic("unsupported -Dbackend={s}; expected ipc_unixsocket, ipc_unixsocket_http, std_http, or fast_http", .{backend});
-    }
     if (!std.mem.eql(u8, fast_http_strategy, "threaded_probe") and !std.mem.eql(u8, fast_http_strategy, "pool") and !std.mem.eql(u8, fast_http_strategy, "event_loop")) {
         std.debug.panic("unsupported -Dfast-http-strategy={s}; expected threaded_probe, pool or event_loop", .{fast_http_strategy});
     }
@@ -165,9 +215,6 @@ pub fn addService(b: *std.Build, options: Options) Service {
         options.optimize;
     const lua_runtime = !std.mem.eql(u8, mode, "release-static");
     const lua_state_strategy = if (lua_runtime and std.mem.eql(u8, hybrid_profile, "optimized")) "per_thread_cached_refs" else if (lua_runtime and std.mem.eql(u8, hybrid_profile, "single_owner")) "single_owner_locked" else if (lua_runtime) "per_request_state" else "none";
-    const is_native_ipc = std.mem.eql(u8, backend, "ipc_unixsocket");
-    const is_unix_transport = is_native_ipc or std.mem.eql(u8, backend, "ipc_unixsocket_http");
-
     const project_graph_input = projectPath(b, project_root, graph_input);
     const project_graph_output = projectPath(b, project_root, graph_output);
     const project_lua_root = projectPath(b, project_root, lua_root);
@@ -209,6 +256,9 @@ pub fn addService(b: *std.Build, options: Options) Service {
         \\pub const fast_http_strategy = "{s}";
         \\pub const fast_http_workers = {};
         \\pub const fast_http_queue = {};
+        \\pub const std_http_timeout_ms = {};
+        \\pub const fast_http_read_timeout_ms = {};
+        \\pub const fast_http_idle_timeout_ms = {};
         \\pub const unix_socket_path = "{s}";
         \\pub const unix_socket_mode = "{s}";
         \\pub const unix_socket_unlink_stale = {};
@@ -237,24 +287,27 @@ pub fn addService(b: *std.Build, options: Options) Service {
     , .{
         mode,
         backend,
-        if (is_unix_transport) "unix" else "tcp",
-        if (is_native_ipc) "meteorite.ipc.v0" else "http/1.1",
+        facts.transport,
+        facts.protocol,
         fast_http_strategy,
         fast_http_workers,
         fast_http_queue,
+        options.std_http_timeout_ms,
+        options.fast_http_read_timeout_ms,
+        options.fast_http_idle_timeout_ms,
         unix_socket_path,
         unix_socket_mode,
         unix_socket_unlink_stale,
         require_peer_credentials,
         peer_allow_uid,
         peer_allow_gid,
-        !is_native_ipc,
-        !is_native_ipc,
-        !is_native_ipc,
-        !is_native_ipc,
-        is_native_ipc,
-        is_native_ipc,
-        !is_native_ipc,
+        facts.http_headers,
+        facts.cookies,
+        facts.cors,
+        facts.redirects,
+        facts.ipc_metadata,
+        facts.peer_credentials,
+        facts.static_files,
         lua_runtime,
         hybrid_profile,
         lua_state_strategy,

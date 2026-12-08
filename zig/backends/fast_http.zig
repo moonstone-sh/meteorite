@@ -6,8 +6,12 @@ const http_date = @import("../server/http_date.zig");
 const peer_addr = @import("peer_addr.zig");
 const unix_listen = @import("unix_listen.zig");
 const event_poller = @import("../server/event_poller.zig");
+const read_timeout = @import("read_timeout.zig");
 
-pub const name = "fast_http";
+/// `ipc_unixsocket_http` is fast_http listening only on the Unix socket given
+/// by -Dunix-socket-path / -Dunix-socket-mode (docs/ipc-unix-socket.md).
+pub const unix_alias = std.mem.eql(u8, build_options.backend, "ipc_unixsocket_http");
+pub const name = if (unix_alias) "ipc_unixsocket_http" else "fast_http";
 pub const connection_strategy = "fast_http_" ++ build_options.fast_http_strategy;
 const strategy_is_event_loop = std.mem.eql(u8, build_options.fast_http_strategy, "event_loop");
 /// `event_loop` (docs/event-loop.md) where the OS has epoll or kqueue; elsewhere it runs as `pool`.
@@ -22,6 +26,16 @@ comptime {
 }
 pub const configured_workers: u16 = build_options.fast_http_workers;
 pub const queue_limit: usize = build_options.fast_http_queue;
+
+/// Read and idle timeouts (zig/backends/read_timeout.zig): the build options
+/// -Dfast-http-read-timeout-ms / -Dfast-http-idle-timeout-ms, replaced at
+/// start-up by the app's `read_timeout_ms` / `idle_timeout_ms`.
+pub var timeouts: read_timeout.Timeouts = .{
+    .read_ms = build_options.fast_http_read_timeout_ms,
+    .idle_ms = build_options.fast_http_idle_timeout_ms,
+};
+const timed = read_timeout.Timed(Request, &timeouts);
+pub const timedOut = timed.timedOut;
 
 pub const Method = proto.Method;
 pub const Header = proto.Header;
@@ -72,6 +86,8 @@ pub const ListenConfig = struct {
     /// Also (or only) listen on this Unix-domain socket (docs/unix-socket.md).
     unix_path: []const u8 = "",
     unix_mode: []const u8 = "0600",
+    /// Replace a stale socket left at `unix_path` (never a live one or another file).
+    unlink_stale: bool = true,
     io: Io,
 };
 
@@ -123,6 +139,9 @@ pub const Request = struct {
     /// Set for connections over the Unix socket (where the platform reports
     /// credentials); null over TCP.
     peer: ?proto.Peer = null,
+    /// Accepted from the Unix socket: the peer credential policy applies.
+    from_unix: bool = false,
+    timeout: read_timeout.State = .{},
 
     pub fn close(self: *Request, io: Io) void {
         if (!self.closed) {
@@ -134,7 +153,7 @@ pub const Request = struct {
 };
 
 pub fn listen(config: ListenConfig) !Server {
-    const unix_options: unix_listen.Options = .{ .path = config.unix_path, .mode = config.unix_mode };
+    const unix_options: unix_listen.Options = .{ .path = config.unix_path, .mode = config.unix_mode, .unlink_stale = config.unlink_stale };
     if (!config.tcp) {
         if (config.unix_path.len == 0) return error.NoListener;
         return .{ .io = config.io, .inner = try unix_listen.listen(config.io, unix_options), .inner_is_unix = true, .unix_path = config.unix_path };
@@ -175,19 +194,33 @@ pub fn acceptFrom(server: *Server, req: *Request, index: usize) !void {
     req.* = Request{ .stream = try listener.accept(server.io) };
     proto.inc(&counters.total_connections);
     if (from_unix) {
+        req.from_unix = true;
         if (unix_listen.peerCredentials(req.stream)) |credentials| {
             req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
         }
     } else {
         peer_addr.capture(req.stream, &req.remote_addr_storage, &req.remote_addr_len);
     }
-    req.reader = req.stream.reader(server.io, &req.recv_buffer);
-    req.writer = req.stream.writer(server.io, &req.send_buffer);
+    rebind(req, server.io);
 }
 
 /// The peer's credentials over the Unix socket; null over TCP.
 pub fn peer(req: *Request) ?proto.Peer {
     return req.peer;
+}
+
+/// The peer credential policy (-Drequire-peer-credentials, -Dpeer-allow-uid,
+/// -Dpeer-allow-gid) for connections over the Unix socket. TCP connections are
+/// not subject to it.
+pub fn peerAuthorized(req: *Request, allow_uid: []const u8, allow_gid: []const u8) bool {
+    if (!req.from_unix) return true;
+    return proto.peerAllowed(req.peer, allow_uid, allow_gid);
+}
+
+/// Answers a refused peer with 403 and closes the connection.
+pub fn unauthorizedPeer(req: *Request) void {
+    proto.inc(&counters.unauthorized_peers);
+    respondParseError(req, 403, "unauthorized peer");
 }
 
 /// Connected peer's address, or null when it could not be determined.
@@ -203,17 +236,20 @@ pub const Parked = struct {
     remote_addr_storage: peer_addr.Storage = undefined,
     remote_addr_len: u8 = 0,
     peer: ?proto.Peer = null,
+    from_unix: bool = false,
     request_count: u64 = 0,
 };
 
 pub fn park(req: *const Request) Parked {
-    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .peer = req.peer, .request_count = req.request_count };
+    return .{ .stream = req.stream, .remote_addr_storage = req.remote_addr_storage, .remote_addr_len = req.remote_addr_len, .peer = req.peer, .from_unix = req.from_unix, .request_count = req.request_count };
 }
 
 /// Sets `req` up to serve a parked connection.
 pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
-    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .peer = parked.peer, .request_count = parked.request_count };
+    req.* = Request{ .stream = parked.stream, .remote_addr_storage = parked.remote_addr_storage, .remote_addr_len = parked.remote_addr_len, .peer = parked.peer, .from_unix = parked.from_unix, .request_count = parked.request_count };
     rebind(req, io);
+    // The event loop unparks a connection when it became readable.
+    timed.readable(req);
 }
 
 /// Bytes received and not handled yet (pipelined requests).
@@ -223,6 +259,7 @@ pub fn hasBuffered(req: *Request) bool {
 
 pub fn rebind(req: *Request, io: Io) void {
     req.reader = req.stream.reader(io, &req.recv_buffer);
+    timed.install(req);
     req.writer = req.stream.writer(io, &req.send_buffer);
 }
 
@@ -234,10 +271,30 @@ pub fn receiveHead(req: *Request) !void {
     req.has_chunked_encoding = false;
     req.keep_alive = true;
 
-    const request_line = (try req.reader.interface.takeDelimiter('\n')) orelse return error.HttpConnectionClosing;
-    proto.add(&counters.bytes_read, request_line.len + 1);
-    const clean_line = proto.trimCr(request_line);
-    if (clean_line.len == 0) return error.HttpConnectionClosing;
+    timed.beginHead(req);
+    defer timed.endHead(req);
+    // The whole head is buffered before it is parsed, and consumed after:
+    // the request line and headers are slices of the receive buffer, and a
+    // read made once everything buffered was consumed refills that buffer
+    // from its start (a head that arrives in pieces would overwrite them).
+    const r = &req.reader.interface;
+    const head_len = while (true) {
+        const buffered = r.buffered();
+        if (buffered.len > 0 and buffered[0] == '\n') return error.HttpConnectionClosing;
+        if (buffered.len > 1 and buffered[0] == '\r' and buffered[1] == '\n') return error.HttpConnectionClosing;
+        if (headEnd(buffered)) |end| break end;
+        if (buffered.len >= r.buffer.len) return error.HeaderTooLarge;
+        r.fillMore() catch |err| switch (err) {
+            error.EndOfStream => return if (buffered.len == 0) error.HttpConnectionClosing else error.BadRequest,
+            error.ReadFailed => return error.ReadFailed,
+        };
+    };
+    const head = r.buffered()[0..head_len];
+    r.toss(head_len);
+    proto.add(&counters.bytes_read, head_len);
+
+    var lines = std.mem.splitScalar(u8, head, '\n');
+    const clean_line = proto.trimCr(lines.next().?);
 
     var parts = std.mem.splitScalar(u8, clean_line, ' ');
     const method_text = parts.next() orelse return error.BadRequest;
@@ -258,16 +315,7 @@ pub fn receiveHead(req: *Request) !void {
     }
     req.keep_alive = !std.mem.eql(u8, version_text, "HTTP/1.0");
 
-    // Read headers with a total header size limit to prevent unbounded reads.
-    var total_header_bytes: usize = 0;
-    const max_header_bytes: usize = 16384; // recv buffer size
-
-    while (true) {
-        const line = (try req.reader.interface.takeDelimiter('\n')) orelse return error.BadRequest;
-        proto.add(&counters.bytes_read, line.len + 1);
-        total_header_bytes += line.len + 1;
-        if (total_header_bytes > max_header_bytes) return error.HeaderTooLarge;
-
+    while (lines.next()) |line| {
         const clean = proto.trimCr(line);
         if (clean.len == 0) break;
         if (clean[0] == ' ' or clean[0] == '\t') return error.BadRequest;
@@ -276,10 +324,8 @@ pub fn receiveHead(req: *Request) !void {
         const value = std.mem.trim(u8, clean[colon + 1 ..], " \t");
         if (!proto.isToken(header_name)) return error.BadRequest;
 
-        // Reject header values containing CR/LF (header injection prevention)
-        if (std.mem.indexOfScalar(u8, value, '\r') != null or std.mem.indexOfScalar(u8, value, '\n') != null) {
-            return error.BadRequest;
-        }
+        // Reject header values containing CR (header injection prevention)
+        if (std.mem.indexOfScalar(u8, value, '\r') != null) return error.BadRequest;
 
         if (req.header_count < req.headers.len) {
             req.headers[req.header_count] = .{ .name = header_name, .value = value };
@@ -301,6 +347,25 @@ pub fn receiveHead(req: *Request) !void {
     req.request_count += 1;
     if (req.request_count > 1) proto.inc(&counters.keepalive_reuse_count);
     req.close_after_response = !req.keep_alive;
+}
+
+/// Length of the request head in `bytes` up to and including the empty line
+/// that ends it ("\n\n" or "\n\r\n"), or null when it has not all arrived.
+fn headEnd(bytes: []const u8) ?usize {
+    var from: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, bytes, from, '\n')) |nl| {
+        if (nl + 1 < bytes.len and bytes[nl + 1] == '\n') return nl + 2;
+        if (nl + 2 < bytes.len and bytes[nl + 1] == '\r' and bytes[nl + 2] == '\n') return nl + 3;
+        from = nl + 1;
+    }
+    return null;
+}
+
+test "headEnd finds the empty line that ends a head" {
+    try std.testing.expectEqual(@as(?usize, 18), headEnd("GET / HTTP/1.1\r\n\r\nbody"));
+    try std.testing.expectEqual(@as(?usize, 16), headEnd("GET / HTTP/1.1\n\nbody"));
+    try std.testing.expectEqual(@as(?usize, null), headEnd("GET / HTTP/1.1\r\nHost: x\r\n"));
+    try std.testing.expectEqual(@as(?usize, null), headEnd("GET / HTTP/1.1\r\n\r"));
 }
 
 pub fn respondParseError(req: *Request, status: u16, body: []const u8) void {

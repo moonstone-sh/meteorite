@@ -35,9 +35,21 @@ start_server() {
   done
 }
 
-stop_server() {
+stop_server() { # name
+  # Shut down with an SSE stream open: the shutdown waits for it, and idle
+  # pool workers are woken meanwhile (they once closed an undefined socket
+  # there and panicked).
+  curl -sN --max-time 3 "http://127.0.0.1:$PORT/events" >/dev/null 2>&1 &
+  local sse=$!
+  sleep 0.3
   kill "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
+  wait "$sse" 2>/dev/null || true
+  if grep -q "panic" "$OUT/server-$1.log"; then
+    echo "FAIL $1: the server panicked while shutting down" >&2
+    grep -A8 "panic" "$OUT/server-$1.log" | head -20 >&2
+    exit 1
+  fi
 }
 
 for variant in "threaded" "pool -Dfast-http-strategy=pool -Dfast-http-workers=8" "event_loop -Dfast-http-strategy=event_loop -Dfast-http-workers=8"; do
@@ -46,7 +58,7 @@ for variant in "threaded" "pool -Dfast-http-strategy=pool -Dfast-http-workers=8"
   # shellcheck disable=SC2086
   start_server "$name" $flags
   python3 -I fixtures/tests/streaming_client.py "$PORT" "$SERVER_PID" "$FIXTURE" || { tail -20 "$OUT/server-$name.log" >&2; exit 1; }
-  stop_server
+  stop_server "$name"
 done
 
 # std_http serves one connection at a time: files and streams work, SSE is refused.
@@ -56,6 +68,6 @@ start_server std -Dbackend=std_http
 [[ "$(curl -fsS "http://127.0.0.1:$PORT/files/download")" == "small file" ]]
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/events")" == "500" ]]
 grep -q "SseNeedsConcurrentBackend" "$OUT/server-std.log"
-stop_server
+stop_server std
 echo "  ok    std_http: streams work, SSE refused (500, SseNeedsConcurrentBackend)"
 echo "PASS: streaming acceptance"

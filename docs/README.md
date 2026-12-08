@@ -9,9 +9,9 @@ historical archive material.
 ## Product Docs
 
 - `examples.md` — copyable route and app shapes; not init templates.
-- `deployment.md` — release layout, deployment model, and non-goals.
+- `deployment.md` — release layout, deployment model, backends and how many connections each serves at once, and non-goals.
 - `benchmarks.md` — benchmark methodology, scripts, and result interpretation.
-- `ipc-unix-socket.md` — Unix-socket IPC status and usage notes.
+- `ipc-unix-socket.md` — Unix-socket IPC backends (`ipc_unixsocket`, `ipc_unixsocket_http`): concurrency, peer credentials, usage notes.
 - `websockets.md` — WebSocket routes (`app:ws`), the `ctx.ws` API, topics and `ctx:publish`, limits, heartbeats and backend support.
 - `streaming.md` — streamed responses (`ctx:stream`, `ctx:send_file`), Server-Sent Events (`ctx:sse`), disconnects and backpressure.
 - `event-loop.md` — the `event_loop` connection strategy: how it works, choosing a strategy, measurements.

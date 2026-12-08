@@ -68,9 +68,9 @@ Modes:
 
 Backends:
   fast_http            High-performance HTTP backend
-  std_http             Zig std HTTP backend
+  std_http             Zig std HTTP backend (one connection at a time)
   ipc_unixsocket       Native Meteorite IPC over UNIX sockets
-  ipc_unixsocket_http  HTTP/1.1 over UNIX sockets
+  ipc_unixsocket_http  HTTP/1.1 over UNIX sockets (fast_http on the socket)
 
 Unix socket flags:
   --unix-socket-path <path>

@@ -48,6 +48,11 @@ Connection strategies (`threaded_probe`, `pool`, `event_loop`) are compared by
 `fixtures/apps/capacity-service`: 64 and 1000 keep-alive clients, and 64
 clients while 4000 idle connections are held. It writes
 `bench/results/strategies-*/summary.md`; see `docs/event-loop.md`.
+`bench/unix-strategies.sh [--duration SECONDS] [--workers N] [--rounds N]`
+does the same for `ipc_unixsocket_http` over its Unix socket (1, 8 and 64
+keep-alive clients, and one client with a new connection per request) and
+writes `bench/results/unix-strategies-*/summary.md`; see
+`docs/ipc-unix-socket.md`.
 
 From the Meteorite project root:
 

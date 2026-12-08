@@ -33,6 +33,50 @@ port at run time.
 UNIX socket backends take their path and mode from build options
 (`-Dunix-socket-path`, `-Dunix-socket-mode`), not from the environment.
 
+### Backends and concurrency
+
+| Backend | Connections |
+|---|---|
+| `fast_http` | concurrent: `-Dfast-http-strategy` `threaded_probe` (default), `pool` or `event_loop` (docs/event-loop.md) |
+| `ipc_unixsocket_http` | `fast_http` on a Unix socket only; same strategies |
+| `ipc_unixsocket` | concurrent: event loop (pool without epoll/kqueue), `-Dfast-http-workers` workers |
+| `std_http` | **one at a time**: a reference backend, not for exposed servers |
+
+`std_http` serves one connection at a time, so a slow client delays every
+other one. Its read timeout bounds that: `-Dstd-http-timeout-ms` (default
+`10000`, `0` waits forever) is the time a whole request head has to arrive
+(also the idle time allowed between keep-alive requests) and the longest a
+body read waits. A connection out of time is closed without a response. The
+timeout is not applied on Windows. The server states the limitation at
+start-up. Use `fast_http` for anything reachable by untrusted clients.
+
+### Read and idle timeouts
+
+`fast_http` (every strategy), `ipc_unixsocket_http` and `ipc_unixsocket` bound
+how long a client can keep the server waiting:
+
+| | build option | app option | default | |
+|---|---|---|---|---|
+| read | `-Dfast-http-read-timeout-ms` | `read_timeout_ms` | `10000` | once the first byte of a request head (or `meteorite.ipc.v0` frame) has arrived, all of it must arrive within this; after the head, each body read waits at most this long |
+| idle | `-Dfast-http-idle-timeout-ms` | `idle_timeout_ms` | `5000` | a connection with no request under way (just accepted, or keep-alive between requests or frames) is closed after this |
+
+`0` disables either. The app option, when declared, replaces the build option:
+
+```lua
+local app = m.app({ name = "api", read_timeout_ms = 5000, idle_timeout_ms = 30000 })
+```
+
+A connection out of time is closed without a response. Two limits because
+their costs differ: a started request holds a thread or worker under every
+strategy, so it gets a short limit; an idle connection holds nothing under
+`event_loop` (it is parked and closed by its loop when the limit passes) and a
+thread or worker under `threaded_probe` / `pool`, and a longer limit lets
+clients and proxies reuse it. Responses being written (SSE, `ctx:stream`,
+`send_file`) do not read and are not cut; WebSocket sessions keep their own
+`idle_timeout_ms` and pings (docs/websockets.md). Not applied on Windows.
+`std_http` keeps its single `-Dstd-http-timeout-ms` (the app options are a
+build error there).
+
 ## Systemd (Linux)
 
 ### Service Unit

@@ -116,12 +116,9 @@ local function manifest_has_named_entry(document, section, name)
   return section_json:find('"name":' .. json_string_pattern(name)) ~= nil
 end
 
---- Dependencies `meteorite init` adds to a Moonstone host (bump the Meteorite
---- constraint with each release; tests/init.lua checks against this table).
-init.host_dependencies = {
-  { name = "moonstone/meteorite", constraint = "^0.8.0", role = "dev" },
-  { name = "moonstone/ballad", constraint = "^0.4.3", role = "tool" },
-}
+--- Dependencies `meteorite init` adds to a Moonstone host (constraints live
+--- in src/cli/dependencies.lua).
+init.host_dependencies = require("cli.dependencies").host
 
 local function apply_manifest_operations(target, build_mode, moon_bin)
   local export = capture(shell_quote(moon_bin) .. " -C " .. shell_quote(target) .. " manifest export --json 2>" .. shell.null .. "")

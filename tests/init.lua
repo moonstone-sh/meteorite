@@ -29,7 +29,7 @@ test "meteorite standalone manifest uses Moonstone v2 canonical storage" (functi
   test.assert_true(manifest:find("manifest_version = 2", 1, true) ~= nil)
   test.assert_true(manifest:find('kind = "script"', 1, true) ~= nil)
   test.assert_true(manifest:find('kind = "app"', 1, true) == nil)
-  test.assert_true(manifest:find('constraint = "^0.4.3"', 1, true) ~= nil)
+  test.assert_true(manifest:find('constraint = "' .. require("cli.dependencies").ballad .. '"', 1, true) ~= nil)
 end)
 
 test "meteorite init augments an empty Moonstone host with canonical tools" (function()

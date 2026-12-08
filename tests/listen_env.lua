@@ -74,4 +74,37 @@ test "unix_socket needs the fast_http backend" (function()
   os.execute("rm -rf '" .. out .. "'")
 end)
 
+test "read and idle timeouts are carried to the listen config" (function()
+  local graph = graph_for({ name = "timeouts", read_timeout_ms = 5000, idle_timeout_ms = 0 })
+  test.assert_eq(graph.listen.read_timeout_ms, 5000, "read_timeout_ms")
+  test.assert_eq(graph.listen.idle_timeout_ms, 0, "idle_timeout_ms (0 disables)")
+  local plain = graph_for({ name = "no-timeouts" })
+  test.assert_eq(plain.listen.read_timeout_ms, nil, "build option unless declared")
+  test.assert_eq(plain.listen.idle_timeout_ms, nil, "build option unless declared")
+  local zon = require("codegen.zon").encode(graph.listen)
+  test.assert_true(zon:find(".read_timeout_ms = 5000,", 1, true) ~= nil, zon)
+end)
+
+test "read and idle timeouts reject bad values" (function()
+  test.assert_error(function() graph_for({ name = "a", read_timeout_ms = -1 }) end, "read_timeout_ms must be a whole number of milliseconds", "negative")
+  test.assert_error(function() graph_for({ name = "b", idle_timeout_ms = 1.5 }) end, "idle_timeout_ms must be a whole number of milliseconds", "fraction")
+  test.assert_error(function() graph_for({ name = "c", read_timeout_ms = "10s" }) end, "read_timeout_ms must be a whole number of milliseconds", "string")
+  test.assert_error(function() graph_for({ name = "d", idle_timeout_ms = 2 ^ 31 }) end, "idle_timeout_ms must be a whole number of milliseconds", "too large")
+end)
+
+test "read and idle timeouts are refused on std_http, accepted on the concurrent backends" (function()
+  local emitter = require("codegen.emitter")
+  local app = m.app({ name = "timeouts-std", read_timeout_ms = 1000 })
+  app:get("/", "handlers.ok")
+  local out = ".meteorite/graph/listen-env-timeouts"
+  test.assert_error(function() emitter.emit(app, { output = out, backend = "std_http" }) end,
+    "backend-incompatible listen options", "std_http")
+  for _, backend in ipairs({ "fast_http", "ipc_unixsocket_http" }) do
+    emitter.emit(app, { output = out, backend = backend })
+    local listen = assert(io.open(out .. "/listen.zon")):read("*a")
+    test.assert_true(listen:find(".read_timeout_ms = 1000,", 1, true) ~= nil, backend)
+  end
+  os.execute("rm -rf '" .. out .. "'")
+end)
+
 test.run()

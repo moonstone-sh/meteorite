@@ -1,0 +1,54 @@
+// What each backend is: its transport, wire protocol and capabilities. The
+// one source for these facts: zig/build_api.zig imports this file into the
+// server's build_info, and src/core/backends.lua reads it for the graph and
+// release manifests. tests/backends.lua checks both readings agree.
+//
+// `peer_credentials` says the backend applies the Unix peer credential policy
+// (-Drequire-peer-credentials, -Dpeer-allow-uid/-gid). The server also needs
+// an OS that reports peer credentials (Linux or macOS).
+.{
+    .std_http = .{
+        .transport = "tcp",
+        .protocol = "http/1.1",
+        .http_headers = true,
+        .cookies = true,
+        .cors = true,
+        .redirects = true,
+        .ipc_metadata = false,
+        .peer_credentials = false,
+        .static_files = true,
+    },
+    .fast_http = .{
+        .transport = "tcp",
+        .protocol = "http/1.1",
+        .http_headers = true,
+        .cookies = true,
+        .cors = true,
+        .redirects = true,
+        .ipc_metadata = false,
+        .peer_credentials = true,
+        .static_files = true,
+    },
+    .ipc_unixsocket_http = .{
+        .transport = "unix",
+        .protocol = "http/1.1",
+        .http_headers = true,
+        .cookies = true,
+        .cors = true,
+        .redirects = true,
+        .ipc_metadata = false,
+        .peer_credentials = true,
+        .static_files = true,
+    },
+    .ipc_unixsocket = .{
+        .transport = "unix",
+        .protocol = "meteorite.ipc.v0",
+        .http_headers = false,
+        .cookies = false,
+        .cors = false,
+        .redirects = false,
+        .ipc_metadata = true,
+        .peer_credentials = true,
+        .static_files = false,
+    },
+}

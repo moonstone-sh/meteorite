@@ -12,25 +12,30 @@ if [[ ! -x "$LUA_BIN" ]]; then
   exit 1
 fi
 
+OUT="$(mktemp -d)"
+chmod 700 "$OUT"
+target_args=()
+# Pass e.g. METEORITE_TEST_TARGET=x86_64-linux-gnu where the host linker needs it.
+[[ -n "${METEORITE_TEST_TARGET:-}" ]] && target_args=(-Dtarget="$METEORITE_TEST_TARGET")
+
 NATIVE_GRAPH=".meteorite/graph/ipc-native-fixture"
 HTTP_GRAPH=".meteorite/graph/ipc-http-fixture"
-NATIVE_BIN="/tmp/meteorite-ipc-native-fixture-server"
-HTTP_BIN="/tmp/meteorite-ipc-http-fixture-server"
-NATIVE_BUILD_LOG="/tmp/meteorite-ipc-native-fixture-build.log"
-HTTP_BUILD_LOG="/tmp/meteorite-ipc-http-fixture-build.log"
-HTTP_LOG="/tmp/meteorite-ipc-http-fixture-server.log"
-HTTP_SOCK="/tmp/meteorite-ipc-http-fixture.sock"
-NATIVE_LOG="/tmp/meteorite-ipc-native-fixture-server.log"
-NATIVE_SOCK="/tmp/meteorite-ipc-native-fixture.sock"
+NATIVE_BIN="$OUT/native-fixture-server"
+HTTP_BIN="$OUT/http-fixture-server"
+NATIVE_BUILD_LOG="$OUT/native-fixture-build.log"
+HTTP_BUILD_LOG="$OUT/http-fixture-build.log"
+HTTP_LOG="$OUT/http-fixture-server.log"
+HTTP_SOCK="$OUT/http-fixture.sock"
+NATIVE_LOG="$OUT/native-fixture-server.log"
+NATIVE_SOCK="$OUT/native-fixture.sock"
 
 rm -rf "$NATIVE_GRAPH" "$HTTP_GRAPH"
-rm -f "$NATIVE_BIN" "$HTTP_BIN" "$NATIVE_BUILD_LOG" "$HTTP_BUILD_LOG" "$NATIVE_LOG" "$HTTP_LOG" "$NATIVE_SOCK" "$HTTP_SOCK"
 
 "$LUA_BIN" src/cli/main.lua graph \
   fixtures/apps/ipc-native-service/src/main.lua \
   "$NATIVE_GRAPH" \
   release-hybrid \
-  ipc_unixsocket >/tmp/meteorite-ipc-native-fixture-graph.log
+  ipc_unixsocket >"$OUT/native-fixture-graph.log"
 
 test -f "$NATIVE_GRAPH/messages.zon"
 grep -q 'health.get' "$NATIVE_GRAPH/messages.zon"
@@ -46,7 +51,7 @@ zig build install-server \
   -Dbackend=ipc_unixsocket \
   -Dgraph-input=fixtures/apps/ipc-native-service/src/main.lua \
   -Dgraph-output="$NATIVE_GRAPH" \
-  -Dunix-socket-path="$NATIVE_SOCK" \
+  -Dunix-socket-path="$NATIVE_SOCK" "${target_args[@]}" \
   -- "$NATIVE_BIN" >"$NATIVE_BUILD_LOG"
 
 test -x "$NATIVE_BIN"
@@ -277,13 +282,98 @@ case "$cli_inspect" in
   *) echo "unexpected ipc cli inspect output: $cli_inspect" >&2; exit 1 ;;
 esac
 
+# Idle connections hold no other client up (MS-17).
+python3 -I fixtures/tests/ipc_idle_client.py native "$NATIVE_SOCK"
+
+native_health() { # socket: health.get answers ok
+  python3 - "$1" <<'PY'
+import socket, struct, sys
+route = b"health.get"
+frame = struct.pack("<IHHQHHI", 20 + len(route), 0, 0, 9, len(route), 0, 0) + route
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    client.connect(sys.argv[1])
+    client.sendall(frame)
+    header = b""
+    while len(header) < 26:
+        chunk = client.recv(26 - len(header))
+        assert chunk, "closed before the response"
+        header += chunk
+assert struct.unpack("<IHHQHHHI", header)[4] == 0, "health.get did not answer ok"
+PY
+}
+
+# A second server on the live socket is refused and the first keeps serving.
+second_status=0
+timeout 10 "$NATIVE_BIN" >"$OUT/native-second.log" 2>&1 || second_status=$?
+test "$second_status" -ne 0 && test "$second_status" -ne 124
+grep -q 'AddressInUse' "$OUT/native-second.log"
+test -S "$NATIVE_SOCK"
+native_health "$NATIVE_SOCK"
+
 kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
+# Closing removes the socket file.
+test ! -e "$NATIVE_SOCK"
+
+# A stale socket (nothing listening) is replaced; any other file is refused.
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$NATIVE_SOCK"
+test -S "$NATIVE_SOCK"
+"$NATIVE_BIN" >"$OUT/native-stale.log" 2>&1 &
+server_pid=$!
+register_pid "$server_pid"
+for _ in $(seq 1 100); do native_health "$NATIVE_SOCK" 2>/dev/null && break; sleep 0.1; done
+native_health "$NATIVE_SOCK"
+kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
+echo "not a socket" >"$NATIVE_SOCK"
+regular_status=0
+timeout 10 "$NATIVE_BIN" >"$OUT/native-regular.log" 2>&1 || regular_status=$?
+test "$regular_status" -ne 0 && test "$regular_status" -ne 124
+grep -q 'StalePathIsNotSocket' "$OUT/native-regular.log"
+grep -q 'not a socket' "$NATIVE_SOCK"
+rm -f "$NATIVE_SOCK"
+echo "ok   ipc_unixsocket: live socket refused, stale socket replaced, other files kept"
+
+# Peer credential policy on the native backend: another uid is refused with
+# result unauthorized_peer (6).
+zig build install-server \
+  -Dmode=release-hybrid \
+  -Dbackend=ipc_unixsocket \
+  -Dgraph-input=fixtures/apps/ipc-native-service/src/main.lua \
+  -Dgraph-output="$NATIVE_GRAPH" \
+  -Dunix-socket-path="$NATIVE_SOCK" "${target_args[@]}" \
+  -Drequire-peer-credentials=true -Dpeer-allow-uid="$(( $(id -u) + 1 ))" \
+  -- "$OUT/native-peer-refused" >"$OUT/native-peer-build.log" 2>&1 || { cat "$OUT/native-peer-build.log" >&2; exit 1; }
+"$OUT/native-peer-refused" >"$OUT/native-peer-refused.log" 2>&1 &
+server_pid=$!
+register_pid "$server_pid"
+for _ in $(seq 1 100); do [[ -S "$NATIVE_SOCK" ]] && break; sleep 0.1; done
+python3 - "$NATIVE_SOCK" <<'PY'
+import socket, struct, sys
+route = b"health.get"
+frame = struct.pack("<IHHQHHI", 20 + len(route), 0, 0, 5, len(route), 0, 0) + route
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    client.connect(sys.argv[1])
+    client.sendall(frame)
+    header = b""
+    while len(header) < 26:
+        chunk = client.recv(26 - len(header))
+        assert chunk, "closed before the response"
+        header += chunk
+result = struct.unpack("<IHHQHHHI", header)[4]
+assert result == 6, f"expected unauthorized_peer (6), got {result}"
+print("ok   ipc_unixsocket: another uid is refused")
+PY
+kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
 
 "$LUA_BIN" src/cli/main.lua graph \
   fixtures/apps/ipc-unixsocket-http-service/src/main.lua \
   "$HTTP_GRAPH" \
   release-hybrid \
-  ipc_unixsocket_http >/tmp/meteorite-ipc-http-fixture-graph.log
+  ipc_unixsocket_http >"$OUT/http-fixture-graph.log"
 
 test -f "$HTTP_GRAPH/routes.zon"
 grep -q '/health' "$HTTP_GRAPH/routes.zon"
@@ -295,7 +385,7 @@ zig build install-server \
   -Dbackend=ipc_unixsocket_http \
   -Dgraph-input=fixtures/apps/ipc-unixsocket-http-service/src/main.lua \
   -Dgraph-output="$HTTP_GRAPH" \
-  -Dunix-socket-path="$HTTP_SOCK" \
+  -Dunix-socket-path="$HTTP_SOCK" "${target_args[@]}" \
   -- "$HTTP_BIN" >"$HTTP_BUILD_LOG"
 
 test -x "$HTTP_BIN"
@@ -318,8 +408,8 @@ test -S "$HTTP_SOCK"
 http_health=$(curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/health)
 test "$http_health" = "ok"
 
-curl --unix-socket "$HTTP_SOCK" -fsS 'http://localhost/users/42?verbose=true' > /tmp/meteorite-ipc-http-users.json
-python3 - /tmp/meteorite-ipc-http-users.json <<'PY'
+curl --unix-socket "$HTTP_SOCK" -fsS 'http://localhost/users/42?verbose=true' > "$OUT/http-users.json"
+python3 - "$OUT/http-users.json" <<'PY'
 import json, sys
 body = json.load(open(sys.argv[1]))
 assert body == {"id": 42, "verbose": True}, body
@@ -328,51 +418,53 @@ PY
 curl --unix-socket "$HTTP_SOCK" -fsS \
   -H 'Content-Type: application/json' \
   -d '{"message":"hello"}' \
-  http://localhost/echo > /tmp/meteorite-ipc-http-echo.json
-python3 - /tmp/meteorite-ipc-http-echo.json <<'PY'
+  http://localhost/echo > "$OUT/http-echo.json"
+python3 - "$OUT/http-echo.json" <<'PY'
 import json, sys
 body = json.load(open(sys.argv[1]))
 assert body == {"message": "hello"}, body
 PY
 
-curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/headers > /tmp/meteorite-ipc-http-headers.txt
-grep -qi '^access-control-allow-origin: \*' /tmp/meteorite-ipc-http-headers.txt
-grep -qi '^x-meteorite-fixture: ipc_unixsocket_http' /tmp/meteorite-ipc-http-headers.txt
+curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/headers > "$OUT/http-headers.txt"
+grep -qi '^access-control-allow-origin: \*' "$OUT/http-headers.txt"
+grep -qi '^x-meteorite-fixture: ipc_unixsocket_http' "$OUT/http-headers.txt"
 
-curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/cookies/set > /tmp/meteorite-ipc-http-cookie.txt
-grep -qi '^set-cookie: session=uds;' /tmp/meteorite-ipc-http-cookie.txt
-grep -qi 'httponly' /tmp/meteorite-ipc-http-cookie.txt
-grep -qi 'samesite=lax' /tmp/meteorite-ipc-http-cookie.txt
+curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/cookies/set > "$OUT/http-cookie.txt"
+grep -qi '^set-cookie: session=uds;' "$OUT/http-cookie.txt"
+grep -qi 'httponly' "$OUT/http-cookie.txt"
+grep -qi 'samesite=lax' "$OUT/http-cookie.txt"
 
-redirect_status=$(curl --unix-socket "$HTTP_SOCK" -sS -o /tmp/meteorite-ipc-http-redirect.body -w '%{http_code}' http://localhost/redirect)
+redirect_status=$(curl --unix-socket "$HTTP_SOCK" -sS -o "$OUT/http-redirect.body" -w '%{http_code}' http://localhost/redirect)
 test "$redirect_status" = "302"
-curl --unix-socket "$HTTP_SOCK" -sSI http://localhost/redirect > /tmp/meteorite-ipc-http-redirect.txt
-grep -qi '^location: /health' /tmp/meteorite-ipc-http-redirect.txt
+curl --unix-socket "$HTTP_SOCK" -sSI http://localhost/redirect > "$OUT/http-redirect.txt"
+grep -qi '^location: /health' "$OUT/http-redirect.txt"
 
-curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/secure > /tmp/meteorite-ipc-http-secure.txt
-grep -qi '^x-content-type-options: nosniff' /tmp/meteorite-ipc-http-secure.txt
-grep -qi '^x-frame-options: DENY' /tmp/meteorite-ipc-http-secure.txt
-grep -qi '^referrer-policy: no-referrer' /tmp/meteorite-ipc-http-secure.txt
+curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/secure > "$OUT/http-secure.txt"
+grep -qi '^x-content-type-options: nosniff' "$OUT/http-secure.txt"
+grep -qi '^x-frame-options: DENY' "$OUT/http-secure.txt"
+grep -qi '^referrer-policy: no-referrer' "$OUT/http-secure.txt"
 
-curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/static/hello.txt > /tmp/meteorite-ipc-http-static.txt
-grep -q '^hello over uds$' /tmp/meteorite-ipc-http-static.txt
-curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/static/hello.txt > /tmp/meteorite-ipc-http-static-headers.txt
-static_etag=$(awk 'BEGIN{IGNORECASE=1} /^etag:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' /tmp/meteorite-ipc-http-static-headers.txt)
+curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/static/hello.txt > "$OUT/http-static.txt"
+grep -q '^hello over uds$' "$OUT/http-static.txt"
+curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/static/hello.txt > "$OUT/http-static-headers.txt"
+static_etag=$(awk 'BEGIN{IGNORECASE=1} /^etag:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "$OUT/http-static-headers.txt")
 test -n "$static_etag"
-conditional_status=$(curl --unix-socket "$HTTP_SOCK" -sS -o /tmp/meteorite-ipc-http-conditional.body -w '%{http_code}' -H "If-None-Match: $static_etag" http://localhost/static/hello.txt)
+conditional_status=$(curl --unix-socket "$HTTP_SOCK" -sS -o "$OUT/http-conditional.body" -w '%{http_code}' -H "If-None-Match: $static_etag" http://localhost/static/hello.txt)
 test "$conditional_status" = "304"
 
-curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/headable > /tmp/meteorite-ipc-http-head.txt
-grep -qi '^x-meteorite-head: ok' /tmp/meteorite-ipc-http-head.txt
-grep -qi '^content-length: 8' /tmp/meteorite-ipc-http-head.txt
+curl --unix-socket "$HTTP_SOCK" -fsSI http://localhost/headable > "$OUT/http-head.txt"
+grep -qi '^x-meteorite-head: ok' "$OUT/http-head.txt"
+grep -qi '^content-length: 8' "$OUT/http-head.txt"
 
-curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/__meteorite/info > /tmp/meteorite-ipc-http-info.json
-python3 - /tmp/meteorite-ipc-http-info.json <<'PY'
+curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/__meteorite/info > "$OUT/http-info.json"
+python3 - "$OUT/http-info.json" <<'PY'
 import json, sys
 info = json.load(open(sys.argv[1]))
 assert info["backend"] == "ipc_unixsocket_http", info
 assert info["transport"] == "unix", info
 assert info["protocol"] == "http/1.1", info
+# Without -Dfast-http-strategy the alias runs on the event loop.
+assert info["connection_strategy"] == "fast_http_event_loop", info
 cap = info["capabilities"]
 assert cap["http_headers"] is True, cap
 assert cap["cors"] is True, cap
@@ -381,9 +473,58 @@ assert cap["redirects"] is True, cap
 assert cap["static_files"] is True, cap
 PY
 
-kill "$http_pid" 2>/dev/null || true
+# The alias keeps its 0660 default socket mode (-Dunix-socket-mode).
+test "$(stat -c %a "$HTTP_SOCK")" = "660"
 
-rm -rf "$NATIVE_GRAPH" "$HTTP_GRAPH"
-rm -f "$NATIVE_BIN" "$HTTP_BIN" "$NATIVE_SOCK" "$HTTP_SOCK"
+# Idle connections hold no other client up (MS-17).
+python3 -I fixtures/tests/ipc_idle_client.py http "$HTTP_SOCK"
+
+kill "$http_pid" 2>/dev/null || true
+wait "$http_pid" 2>/dev/null || true
+
+# Peer credential policy on the alias (Linux and macOS report credentials).
+build_http_peer() { # binary uid [extra args]
+  zig build install-server \
+    -Dmode=release-hybrid \
+    -Dbackend=ipc_unixsocket_http "${@:3}" \
+    -Dgraph-input=fixtures/apps/ipc-unixsocket-http-service/src/main.lua \
+    -Dgraph-output="$HTTP_GRAPH" \
+    -Dunix-socket-path="$HTTP_SOCK" "${target_args[@]}" \
+    -Drequire-peer-credentials=true -Dpeer-allow-uid="$2" \
+    -- "$1" >"$OUT/peer-build.log" 2>&1 || { cat "$OUT/peer-build.log" >&2; exit 1; }
+}
+
+start_http() { # binary log
+  "$1" >"$2" 2>&1 &
+  http_pid=$!
+  register_pid "$http_pid"
+  for _ in $(seq 1 100); do
+    [[ -S "$HTTP_SOCK" ]] && break
+    sleep 0.1
+  done
+  test -S "$HTTP_SOCK"
+}
+
+my_uid="$(id -u)"
+# An explicit -Dfast-http-strategy wins over the alias default.
+build_http_peer "$OUT/http-peer-allowed" "$my_uid" -Dfast-http-strategy=pool
+start_http "$OUT/http-peer-allowed" "$OUT/http-peer-allowed.log"
+test "$(curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/health)" = "ok"
+curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/__meteorite/info >"$OUT/http-peer-info.json"
+grep -q '"peer_credentials":true' "$OUT/http-peer-info.json"
+grep -q '"connection_strategy":"fast_http_pool"' "$OUT/http-peer-info.json"
+kill "$http_pid" 2>/dev/null || true
+wait "$http_pid" 2>/dev/null || true
+
+build_http_peer "$OUT/http-peer-refused" "$((my_uid + 1))"
+start_http "$OUT/http-peer-refused" "$OUT/http-peer-refused.log"
+refused_status=$(curl --unix-socket "$HTTP_SOCK" -sS -o "$OUT/http-peer-refused.body" -w '%{http_code}' http://localhost/health)
+test "$refused_status" = "403"
+grep -q 'unauthorized peer' "$OUT/http-peer-refused.body"
+kill "$http_pid" 2>/dev/null || true
+wait "$http_pid" 2>/dev/null || true
+echo "ok   ipc_unixsocket_http: idle clients, 0660 socket, peer credential policy"
+
+rm -rf "$NATIVE_GRAPH" "$HTTP_GRAPH" "$OUT"
 
 echo "ipc backend fixtures: ok"
