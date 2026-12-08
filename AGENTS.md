@@ -209,7 +209,7 @@ Meteorite's `build.zig` is the core build driver. It:
 | `-Dbackend` | `fast_http` | `fast_http`, `std_http`, `ipc_unixsocket` (native frames), `ipc_unixsocket_http` (`fast_http` on the Unix socket only) |
 | `-Dstd-http-timeout-ms` | `10000` | `std_http` read timeout (it serves one connection at a time); `0` waits forever |
 | `-Dfast-http-read-timeout-ms` | `10000` | `fast_http`, `ipc_unixsocket_http`, `ipc_unixsocket`: a started request head or frame must arrive within it; each body read waits at most it; `0` none. App: `read_timeout_ms` |
-| `-Dfast-http-idle-timeout-ms` | `60000` | the same backends: close a connection with no request under way after it; `0` never. App: `idle_timeout_ms` |
+| `-Dfast-http-idle-timeout-ms` | `5000` | the same backends: close a connection with no request under way after it; `0` never. App: `idle_timeout_ms` |
 | `-Dhybrid-profile` | `default` | `default` or `optimized` (affects Lua state strategy) |
 | `-Drouter-dispatch` | `method_buckets` | `method_buckets`, `static_fast_path`, `param_matchers`, `legacy_scan` |
 | `-Dtarget` | native | Zig cross-compilation target |

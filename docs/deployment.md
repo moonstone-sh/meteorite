@@ -58,7 +58,7 @@ how long a client can keep the server waiting:
 | | build option | app option | default | |
 |---|---|---|---|---|
 | read | `-Dfast-http-read-timeout-ms` | `read_timeout_ms` | `10000` | once the first byte of a request head (or `meteorite.ipc.v0` frame) has arrived, all of it must arrive within this; after the head, each body read waits at most this long |
-| idle | `-Dfast-http-idle-timeout-ms` | `idle_timeout_ms` | `60000` | a connection with no request under way (just accepted, or keep-alive between requests or frames) is closed after this |
+| idle | `-Dfast-http-idle-timeout-ms` | `idle_timeout_ms` | `5000` | a connection with no request under way (just accepted, or keep-alive between requests or frames) is closed after this |
 
 `0` disables either. The app option, when declared, replaces the build option:
 

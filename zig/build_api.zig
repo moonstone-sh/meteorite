@@ -40,7 +40,7 @@ pub const Options = struct {
     fast_http_read_timeout_ms: u32 = 10000,
     /// The same backends: a connection with no request under way is closed
     /// after this (0: never).
-    fast_http_idle_timeout_ms: u32 = 60000,
+    fast_http_idle_timeout_ms: u32 = 5000,
     benchmark_instrumentation: bool = false,
     unix_socket_path: []const u8 = "/tmp/meteorite.sock",
     unix_socket_mode: []const u8 = "0660",
