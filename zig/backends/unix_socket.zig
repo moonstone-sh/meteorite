@@ -1,10 +1,10 @@
 const std = @import("std");
 const Io = std.Io;
-const builtin = @import("builtin");
 const proto = @import("meteorite_protocol");
 const ipc = @import("ipc_protocol.zig");
 const build_options = @import("build_options");
 const event_poller = @import("../server/event_poller.zig");
+const unix_listen = @import("unix_listen.zig");
 
 pub const name = "ipc_unixsocket";
 /// Connections are served by the event loop (docs/event-loop.md): a client
@@ -18,7 +18,7 @@ pub const connection_strategy = if (event_loop_connections) "ipc_unixsocket_even
 pub const bounded = true;
 pub const configured_workers: u16 = build_options.fast_http_workers;
 pub const queue_limit: usize = build_options.fast_http_queue;
-pub const supports_peer_credentials = builtin.os.tag == .linux or builtin.os.tag == .macos;
+pub const supports_peer_credentials = unix_listen.supports_peer_credentials;
 
 pub const Method = proto.Method;
 pub const Header = proto.Header;
@@ -77,13 +77,10 @@ pub const Server = struct {
     io: Io,
     inner: Io.net.Server,
     path: []const u8,
-    cleanup_socket: bool,
 
+    /// Closes the listener and removes its socket file.
     pub fn deinit(self: *Server) void {
-        self.inner.deinit(self.io);
-        if (self.cleanup_socket) {
-            Io.Dir.deleteFileAbsolute(self.io, self.path) catch {};
-        }
+        unix_listen.close(self.io, &self.inner, self.path);
     }
 };
 
@@ -122,58 +119,24 @@ pub const Request = struct {
     }
 };
 
-fn validateSocketPath(socket_path: []const u8) !void {
-    if (socket_path.len == 0) return error.EmptySocketPath;
-    if (socket_path[0] != '/') return error.RelativeSocketPath;
-    if (std.mem.indexOfScalar(u8, socket_path, 0) != null) return error.InvalidSocketPath;
-    if (socket_path.len > Io.net.UnixAddress.max_len) return error.NameTooLong;
-}
-
-fn parseMode(mode: []const u8) !std.c.mode_t {
-    var text = mode;
-    if (text.len == 4 and text[0] == '0') text = text[1..];
-    if (text.len != 3) return error.InvalidSocketMode;
-    return @intCast(try std.fmt.parseInt(u16, text, 8));
-}
-
-fn unlinkStaleSocket(io: Io, socket_path: []const u8, enabled: bool) !void {
-    if (!enabled) return;
-    const stat = Io.Dir.statFile(Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    if (stat.kind != .unix_domain_socket) return error.StalePathIsNotSocket;
-    try Io.Dir.deleteFileAbsolute(io, socket_path);
-}
-
-fn chmodSocket(socket_path: []const u8, mode: []const u8) !void {
-    if (!builtin.link_libc) return;
-    const parsed = try parseMode(mode);
-    var path_z: [Io.net.UnixAddress.max_len + 1:0]u8 = undefined;
-    @memcpy(path_z[0..socket_path.len], socket_path);
-    path_z[socket_path.len] = 0;
-    if (std.c.chmod(&path_z, parsed) != 0) return error.ChmodFailed;
-}
-
+/// Binds through unix_listen: the path is validated, a stale socket is
+/// replaced but a live one (another server) is refused with AddressInUse and
+/// any other file with StalePathIsNotSocket, and the socket is created with
+/// at most `mode`'s permissions.
 pub fn listen(config: ListenConfig) !Server {
-    try validateSocketPath(config.path);
-    try unlinkStaleSocket(config.io, config.path, config.unlink_stale);
-    const address = try Io.net.UnixAddress.init(config.path);
-    var server = Server{
+    return .{
         .io = config.io,
-        .inner = try address.listen(config.io, .{}),
+        .inner = try unix_listen.listen(config.io, .{ .path = config.path, .mode = config.mode, .unlink_stale = config.unlink_stale }),
         .path = config.path,
-        .cleanup_socket = true,
     };
-    errdefer server.deinit();
-    try chmodSocket(config.path, config.mode);
-    return server;
 }
 
 pub fn accept(server: *Server, req: *Request) !void {
     req.* = Request{ .stream = try server.inner.accept(server.io) };
     proto.inc(&counters.total_connections);
-    req.peer = readPeerCredentials(req.stream) catch null;
+    if (unix_listen.peerCredentials(req.stream)) |credentials| {
+        req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
+    }
     req.reader = req.stream.reader(server.io, &req.recv_buffer);
     req.writer = req.stream.writer(server.io, &req.send_buffer);
 }
@@ -416,42 +379,6 @@ pub fn endFixed(req: *Request) !void {
 pub fn endStream(req: *Request) !void {
     _ = req;
     return error.StreamingUnsupported;
-}
-
-fn readPeerCredentials(stream: Io.net.Stream) !?proto.Peer {
-    if (!supports_peer_credentials) return null;
-    if (!builtin.link_libc) return null;
-    const fd = stream.socket.handle;
-    return switch (builtin.os.tag) {
-        .linux => try readLinuxPeerCredentials(fd),
-        .macos => try readDarwinPeerCredentials(fd),
-        else => null,
-    };
-}
-
-fn readLinuxPeerCredentials(fd: std.posix.fd_t) !proto.Peer {
-    const UCred = extern struct {
-        pid: std.c.pid_t,
-        uid: std.c.uid_t,
-        gid: std.c.gid_t,
-    };
-    var credentials: UCred = undefined;
-    var len: std.c.socklen_t = @sizeOf(UCred);
-    if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &credentials, &len) != 0) return error.PeerCredentialsUnavailable;
-    return .{
-        .uid = @intCast(credentials.uid),
-        .gid = @intCast(credentials.gid),
-        .pid = if (credentials.pid >= 0) @intCast(credentials.pid) else null,
-    };
-}
-
-extern "c" fn getpeereid(fd: std.c.fd_t, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
-
-fn readDarwinPeerCredentials(fd: std.posix.fd_t) !proto.Peer {
-    var uid: std.c.uid_t = undefined;
-    var gid: std.c.gid_t = undefined;
-    if (getpeereid(fd, &uid, &gid) != 0) return error.PeerCredentialsUnavailable;
-    return .{ .uid = @intCast(uid), .gid = @intCast(gid), .pid = null };
 }
 
 fn ipcMetadataName(header_name: []const u8) []const u8 {

@@ -19,7 +19,7 @@ Both serve clients concurrently (since 0.9.0): a client that connects and sends 
 
 Before 0.9.0 both served one connection at a time with no idle timeout.
 
-Until 0.9.0 the socket of `ipc_unixsocket_http` was replaced even while another instance listened on it; now a live socket is refused (`AddressInUse`) and only a stale one is replaced, as for `fast_http`. `ipc_unixsocket` still replaces any socket at its path.
+Both bind like `fast_http`'s Unix listener (`zig/backends/unix_listen.zig`): a socket left by a run that is gone is replaced, a live socket (another instance still listening) is refused with `AddressInUse`, any other file at the path is kept and refused with `StalePathIsNotSocket`, the socket is created with at most the requested mode's permissions, and it is deleted on shutdown. Until 0.9.0 both replaced a live socket.
 
 ## Backend Selection
 

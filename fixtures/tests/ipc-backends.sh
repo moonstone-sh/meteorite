@@ -285,8 +285,55 @@ esac
 # Idle connections hold no other client up (MS-17).
 python3 -I fixtures/tests/ipc_idle_client.py native "$NATIVE_SOCK"
 
+native_health() { # socket: health.get answers ok
+  python3 - "$1" <<'PY'
+import socket, struct, sys
+route = b"health.get"
+frame = struct.pack("<IHHQHHI", 20 + len(route), 0, 0, 9, len(route), 0, 0) + route
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    client.connect(sys.argv[1])
+    client.sendall(frame)
+    header = b""
+    while len(header) < 26:
+        chunk = client.recv(26 - len(header))
+        assert chunk, "closed before the response"
+        header += chunk
+assert struct.unpack("<IHHQHHHI", header)[4] == 0, "health.get did not answer ok"
+PY
+}
+
+# A second server on the live socket is refused and the first keeps serving.
+second_status=0
+timeout 10 "$NATIVE_BIN" >"$OUT/native-second.log" 2>&1 || second_status=$?
+test "$second_status" -ne 0 && test "$second_status" -ne 124
+grep -q 'AddressInUse' "$OUT/native-second.log"
+test -S "$NATIVE_SOCK"
+native_health "$NATIVE_SOCK"
+
 kill "$server_pid" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
+# Closing removes the socket file.
+test ! -e "$NATIVE_SOCK"
+
+# A stale socket (nothing listening) is replaced; any other file is refused.
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$NATIVE_SOCK"
+test -S "$NATIVE_SOCK"
+"$NATIVE_BIN" >"$OUT/native-stale.log" 2>&1 &
+server_pid=$!
+register_pid "$server_pid"
+for _ in $(seq 1 100); do native_health "$NATIVE_SOCK" 2>/dev/null && break; sleep 0.1; done
+native_health "$NATIVE_SOCK"
+kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
+echo "not a socket" >"$NATIVE_SOCK"
+regular_status=0
+timeout 10 "$NATIVE_BIN" >"$OUT/native-regular.log" 2>&1 || regular_status=$?
+test "$regular_status" -ne 0 && test "$regular_status" -ne 124
+grep -q 'StalePathIsNotSocket' "$OUT/native-regular.log"
+grep -q 'not a socket' "$NATIVE_SOCK"
+rm -f "$NATIVE_SOCK"
+echo "ok   ipc_unixsocket: live socket refused, stale socket replaced, other files kept"
 
 # Peer credential policy on the native backend: another uid is refused with
 # result unauthorized_peer (6).

@@ -94,7 +94,10 @@ pub fn compile(comptime spec: anytype) type {
             cached_time.start(io);
 
             var server = if (@hasField(backend.ListenConfig, "path"))
-                try backend.listen(.{ .path = build_info.unix_socket_path, .mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io })
+                backend.listen(.{ .path = build_info.unix_socket_path, .mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io }) catch |err| {
+                    std.debug.print("meteorite: cannot listen on {s}: {s}\n", .{ build_info.unix_socket_path, @errorName(err) });
+                    return err;
+                }
             else if (comptime @hasDecl(backend, "unix_alias") and backend.unix_alias)
                 // ipc_unixsocket_http: only the socket from the build options.
                 backend.listen(.{ .tcp = false, .unix_path = build_info.unix_socket_path, .unix_mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io }) catch |err| {
