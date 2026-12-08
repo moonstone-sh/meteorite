@@ -189,8 +189,7 @@ pub fn acceptFrom(server: *Server, req: *Request, index: usize) !void {
     } else {
         peer_addr.capture(req.stream, &req.remote_addr_storage, &req.remote_addr_len);
     }
-    req.reader = req.stream.reader(server.io, &req.recv_buffer);
-    req.writer = req.stream.writer(server.io, &req.send_buffer);
+    rebind(req, server.io);
 }
 
 /// The peer's credentials over the Unix socket; null over TCP.
@@ -257,10 +256,28 @@ pub fn receiveHead(req: *Request) !void {
     req.has_chunked_encoding = false;
     req.keep_alive = true;
 
-    const request_line = (try req.reader.interface.takeDelimiter('\n')) orelse return error.HttpConnectionClosing;
-    proto.add(&counters.bytes_read, request_line.len + 1);
-    const clean_line = proto.trimCr(request_line);
-    if (clean_line.len == 0) return error.HttpConnectionClosing;
+    // The whole head is buffered before it is parsed, and consumed after:
+    // the request line and headers are slices of the receive buffer, and a
+    // read made once everything buffered was consumed refills that buffer
+    // from its start (a head that arrives in pieces would overwrite them).
+    const r = &req.reader.interface;
+    const head_len = while (true) {
+        const buffered = r.buffered();
+        if (buffered.len > 0 and buffered[0] == '\n') return error.HttpConnectionClosing;
+        if (buffered.len > 1 and buffered[0] == '\r' and buffered[1] == '\n') return error.HttpConnectionClosing;
+        if (headEnd(buffered)) |end| break end;
+        if (buffered.len >= r.buffer.len) return error.HeaderTooLarge;
+        r.fillMore() catch |err| switch (err) {
+            error.EndOfStream => return if (buffered.len == 0) error.HttpConnectionClosing else error.BadRequest,
+            error.ReadFailed => return error.ReadFailed,
+        };
+    };
+    const head = r.buffered()[0..head_len];
+    r.toss(head_len);
+    proto.add(&counters.bytes_read, head_len);
+
+    var lines = std.mem.splitScalar(u8, head, '\n');
+    const clean_line = proto.trimCr(lines.next().?);
 
     var parts = std.mem.splitScalar(u8, clean_line, ' ');
     const method_text = parts.next() orelse return error.BadRequest;
@@ -281,16 +298,7 @@ pub fn receiveHead(req: *Request) !void {
     }
     req.keep_alive = !std.mem.eql(u8, version_text, "HTTP/1.0");
 
-    // Read headers with a total header size limit to prevent unbounded reads.
-    var total_header_bytes: usize = 0;
-    const max_header_bytes: usize = 16384; // recv buffer size
-
-    while (true) {
-        const line = (try req.reader.interface.takeDelimiter('\n')) orelse return error.BadRequest;
-        proto.add(&counters.bytes_read, line.len + 1);
-        total_header_bytes += line.len + 1;
-        if (total_header_bytes > max_header_bytes) return error.HeaderTooLarge;
-
+    while (lines.next()) |line| {
         const clean = proto.trimCr(line);
         if (clean.len == 0) break;
         if (clean[0] == ' ' or clean[0] == '\t') return error.BadRequest;
@@ -299,10 +307,8 @@ pub fn receiveHead(req: *Request) !void {
         const value = std.mem.trim(u8, clean[colon + 1 ..], " \t");
         if (!proto.isToken(header_name)) return error.BadRequest;
 
-        // Reject header values containing CR/LF (header injection prevention)
-        if (std.mem.indexOfScalar(u8, value, '\r') != null or std.mem.indexOfScalar(u8, value, '\n') != null) {
-            return error.BadRequest;
-        }
+        // Reject header values containing CR (header injection prevention)
+        if (std.mem.indexOfScalar(u8, value, '\r') != null) return error.BadRequest;
 
         if (req.header_count < req.headers.len) {
             req.headers[req.header_count] = .{ .name = header_name, .value = value };
@@ -324,6 +330,25 @@ pub fn receiveHead(req: *Request) !void {
     req.request_count += 1;
     if (req.request_count > 1) proto.inc(&counters.keepalive_reuse_count);
     req.close_after_response = !req.keep_alive;
+}
+
+/// Length of the request head in `bytes` up to and including the empty line
+/// that ends it ("\n\n" or "\n\r\n"), or null when it has not all arrived.
+fn headEnd(bytes: []const u8) ?usize {
+    var from: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, bytes, from, '\n')) |nl| {
+        if (nl + 1 < bytes.len and bytes[nl + 1] == '\n') return nl + 2;
+        if (nl + 2 < bytes.len and bytes[nl + 1] == '\r' and bytes[nl + 2] == '\n') return nl + 3;
+        from = nl + 1;
+    }
+    return null;
+}
+
+test "headEnd finds the empty line that ends a head" {
+    try std.testing.expectEqual(@as(?usize, 18), headEnd("GET / HTTP/1.1\r\n\r\nbody"));
+    try std.testing.expectEqual(@as(?usize, 16), headEnd("GET / HTTP/1.1\n\nbody"));
+    try std.testing.expectEqual(@as(?usize, null), headEnd("GET / HTTP/1.1\r\nHost: x\r\n"));
+    try std.testing.expectEqual(@as(?usize, null), headEnd("GET / HTTP/1.1\r\n\r"));
 }
 
 pub fn respondParseError(req: *Request, status: u16, body: []const u8) void {
