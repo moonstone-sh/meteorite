@@ -5,7 +5,8 @@
 //
 // `peer_credentials` says the backend applies the Unix peer credential policy
 // (-Drequire-peer-credentials, -Dpeer-allow-uid/-gid). The server also needs
-// an OS that reports peer credentials (Linux or macOS).
+// an OS that reports peer credentials (Linux or macOS; Windows for fast_http
+// and ipc_unixsocket_http, whose local listener is a named pipe).
 .{
     .std_http = .{
         .transport = "tcp",

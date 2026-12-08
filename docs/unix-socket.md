@@ -5,6 +5,9 @@ instead of it. Both listeners serve the same routes, WebSockets, SSE, streams
 and uploads, under every connection strategy (`threaded_probe`, `pool`,
 `event_loop`).
 
+On Windows the same options give a named pipe with the client's user SID
+(see "Windows: a named pipe" below).
+
 The typical use is a local daemon: its own desktop app and CLI connect over
 the socket, which the file system protects, while TCP stays for the network
 (or is off).
@@ -76,9 +79,115 @@ route is also reachable over TCP. Linux reports `uid`, `gid` and `pid`
 
 ## Platforms
 
-Linux, macOS and the BSDs. On Windows `fast_http` listens on TCP only; a
-`unix_socket` makes the server exit at start-up with `UnixSocketUnsupported`.
-Local clients there use loopback TCP with their own authentication.
+Linux, macOS and the BSDs listen on a Unix-domain socket. Windows listens on
+a named pipe with the same options (next section).
+
+## Windows: a named pipe
+
+On Windows the local listener is a named pipe. The app declares it the same
+way, and the path (usually from `path_env`) is a pipe path:
+
+```lua
+local app = m.app({
+  name = "node",
+  port = 7777,
+  unix_socket = { path_env = "NODE_SOCKET" }, -- NODE_SOCKET=\\.\pipe\node-<user>
+  -- tcp = false,
+})
+```
+
+- The path is `\\.\pipe\<name>` (case-insensitive prefix, a name without
+  `\`, at most 256 characters). A `path` declared in Lua may be either form;
+  each server checks the one it gets for its OS, so a Windows server given a
+  Unix path exits at start-up with `NotAPipePath`, and a Unix server given a
+  pipe path with `RelativeSocketPath`.
+- The same routes, WebSockets, SSE, streams and uploads are served on TCP and
+  the pipe, under every strategy that exists on Windows (`threaded_probe`,
+  `pool`; `event_loop` runs as `pool` there, docs/event-loop.md).
+  `ipc_unixsocket_http` works too, on the pipe from `-Dunix-socket-path`.
+  `ipc_unixsocket` (native frames) stays Unix-only.
+- **Access.** The pipe has a protected DACL that grants only the server's
+  user: other users cannot open it (`ERROR_ACCESS_DENIED`), as `0600` keeps
+  them off a Unix socket. `mode` maps as follows: any "other" bit (`0606`,
+  `0666`, ...) also grants Authenticated Users read/write (not the right to
+  create pipe instances); the group bits have no Windows equivalent and are
+  ignored, so `0600` and `0660` are both owner-only. Remote clients
+  (SMB) are always refused (`PIPE_REJECT_REMOTE_CLIENTS`).
+- **One server per pipe.** The first pipe instance is created with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`: a second server on the same path, or
+  anything that created that pipe first, makes the server exit with
+  `AddressInUse`. Pipes vanish with their process, so there is nothing stale
+  to replace (`-Dunix-socket-unlink-stale` does not apply).
+- The start-up log prints `Listening: npipe://\\.\pipe\<name>`.
+
+### Who is connecting (Windows)
+
+`ctx:peer()` is `nil` over TCP and, over the pipe, a table with:
+
+| Field | Value |
+|-------|-------|
+| `sid` | The client's user SID as a string (`"S-1-5-21-...-1001"`), read from the client's token (`ImpersonateNamedPipeClient`). |
+| `same_user` | `true` when that SID is the server's own user. |
+| `pid` | The client's process id (`GetNamedPipeClientProcessId`), when Windows reports it. |
+
+`uid` and `gid` are absent (nil). On Unix the table is unchanged (`uid`,
+`gid`, `pid`; no `sid` or `same_user`). A guard that works on both:
+
+```lua
+local function same_user(ctx)
+  local peer = ctx:peer()
+  if not peer then return false end            -- TCP
+  if peer.same_user ~= nil then return peer.same_user end  -- Windows pipe
+  return peer.uid == my_uid                    -- Unix socket
+end
+```
+
+The SID comes from the client's token, so a client thread impersonating
+another user is identified as that user. A client that opens the pipe with an
+anonymous impersonation level (`SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`)
+cannot be identified and is disconnected before any request is read.
+
+`-Drequire-peer-credentials` applies to pipe connections: every pipe client
+has a peer, so it admits them all unless `-Dpeer-allow-uid` /
+`-Dpeer-allow-gid` are set, which no pipe client matches (they have no uid or
+gid): a refused client gets `403 unauthorized peer`. Use `same_user` or `sid`
+in handlers for Windows policies.
+
+### How it works
+
+The HTTP server reads and writes sockets (requests, WebSocket sessions, SSE,
+streams, the accept loop's poll), so each pipe client is relayed to a socket
+(`zig/backends/windows_pipe.zig`):
+
+1. A thread waits for pipe clients (`ConnectNamedPipe`), keeping one free
+   instance ready.
+2. For each client a thread reads its first bytes (Windows identifies a pipe
+   client only after a read), takes its token's user SID and its pid, and
+   connects to a loopback port the server listens on beside TCP (the
+   "relay", polled by the accept loop like the Unix socket listener).
+3. It writes a preamble on that connection: a random secret created at
+   start-up (never leaves the process) and the client's identity, then the
+   client's bytes. From then on two threads copy bytes in each direction.
+4. The server reads the preamble before the first request. A connection to
+   the relay port without the secret (any other local process) is closed
+   unanswered and counted in `unauthorized_peers`; it never reaches a route.
+
+Each pipe connection costs two threads and one copy of every byte. That suits
+the local API of a desktop app or CLI, not a high-volume front end.
+
+Named pipes rather than Windows' AF_UNIX: AF_UNIX (Windows 10 1803+) has no
+`SO_PEERCRED`, and Zig 0.16 drives sockets through AFD directly, where
+Winsock's peer-pid ioctl is not available; a pipe gives the client's token
+(the user, not only a pid that could be reused), a DACL set at creation and
+first-instance exclusivity.
+
+Like the rest of `fast_http` on Windows, read and idle timeouts do not apply
+(docs/WINDOWS.md): a pipe client that sends nothing holds its relay threads
+and, under `pool`, a worker. The relay port is a loopback TCP port, so any
+local process can connect to it: without the secret it never reaches a route,
+but, as on the TCP port, a connection that sends less than a preamble (42
+bytes) and stays open holds a worker under `pool` (a thread under
+`threaded_probe`) until it closes.
 
 ## Testing
 
@@ -90,3 +199,13 @@ SSE, a 4 MiB stream and concurrent clients over the socket. It then checks the
 socket's lifecycle (a second instance refused, a stale socket replaced, a
 regular file refused and left alone, removal on shutdown) and a `tcp = false`
 build.
+
+On Windows, `tests/windows/local_listener.py` (the Windows workflow) builds
+`fixtures/apps/pipe-service` under every strategy and checks the same routes
+over TCP and the pipe, keep-alive, `ctx:peer()` (SID, pid, `same_user`), a
+same-user route, WebSocket echo, SSE, a 4 MiB stream and concurrent clients;
+then the pipe's DACL, a second server refused, the relay port refusing
+connections without the secret, the peer policy, `tcp = false`,
+`release-static`, and with a temporary local account: refused by default,
+identified as another user (`same_user = false`) under `mode = "0666"`.
+

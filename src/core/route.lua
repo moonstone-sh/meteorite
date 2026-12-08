@@ -625,8 +625,13 @@ function route.normalize_app(app, opts)
     if path == nil and path_env == nil then
       error("meteorite: unix_socket needs a path or a path_env", 0)
     end
-    if path ~= nil and (type(path) ~= "string" or path:sub(1, 1) ~= "/" or #path > 107) then
-      error("meteorite: unix_socket.path must be an absolute path of at most 107 bytes, got " .. tostring(path), 0)
+    -- A Unix socket path, or a named pipe path for a Windows server
+    -- (docs/unix-socket.md, "Windows"); the server checks it again for its OS.
+    local unix_path_ok = type(path) == "string" and path:sub(1, 1) == "/" and #path <= 107
+    local pipe_path_ok = type(path) == "string" and path:lower():sub(1, 9) == "\\\\.\\pipe\\"
+      and #path > 9 and #path <= 256 and not path:find("\\", 10, true)
+    if path ~= nil and not unix_path_ok and not pipe_path_ok then
+      error("meteorite: unix_socket.path must be an absolute path of at most 107 bytes (or \\\\.\\pipe\\<name> on Windows), got " .. tostring(path), 0)
     end
     if path_env ~= nil and (type(path_env) ~= "string" or not path_env:match("^[%a_][%w_]*$")) then
       error("meteorite: unix_socket.path_env must be an environment variable name, got " .. tostring(path_env), 0)

@@ -2,7 +2,7 @@ name: Windows service lifecycle
 on:
   pull_request:
   push:
-    branches: [main, feat/windows-flavors]
+    branches: [main, feat/windows-flavors, feat/windows-local-listener]
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,3 +54,10 @@ jobs:
         run: |
           python tests/windows/lifecycle.py .ci/moonstone/zig-out/bin/moon.exe "$env:RUNNER_TEMP/meteorite-native" .ci/clingy .ci/ballad
           if ($LASTEXITCODE -ne 0) { throw 'Windows lifecycle failed' }
+      - name: Named pipe local listener (TCP and pipe, peer SID, WebSocket, SSE, streams, DACL, policy)
+        # Runs even when the lifecycle step failed (it builds the native Lua itself if needed).
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python tests/windows/local_listener.py .ci/moonstone/zig-out/bin/moon.exe "$env:RUNNER_TEMP/meteorite-native" .ci/clingy .ci/ballad
+          if ($LASTEXITCODE -ne 0) { throw 'Windows named pipe listener failed' }

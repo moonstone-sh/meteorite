@@ -259,7 +259,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
         \\pub const std_http_timeout_ms = {};
         \\pub const fast_http_read_timeout_ms = {};
         \\pub const fast_http_idle_timeout_ms = {};
-        \\pub const unix_socket_path = "{s}";
+        \\pub const unix_socket_path = "{f}";
         \\pub const unix_socket_mode = "{s}";
         \\pub const unix_socket_unlink_stale = {};
         \\pub const require_peer_credentials = {};
@@ -270,7 +270,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
         \\pub const capability_cors = {};
         \\pub const capability_redirects = {};
         \\pub const capability_ipc_metadata = {};
-        \\pub const capability_peer_credentials = {} and (builtin.os.tag == .linux or builtin.os.tag == .macos);
+        \\pub const capability_peer_credentials = {} and (builtin.os.tag == .linux or builtin.os.tag == .macos or (builtin.os.tag == .windows and {}));
         \\pub const capability_static_files = {};
         \\pub const lua_runtime = {};
         \\pub const hybrid_profile = "{s}";
@@ -295,7 +295,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
         options.std_http_timeout_ms,
         options.fast_http_read_timeout_ms,
         options.fast_http_idle_timeout_ms,
-        unix_socket_path,
+        // Escaped: a Windows pipe path has backslashes.
+        std.zig.fmtString(unix_socket_path),
         unix_socket_mode,
         unix_socket_unlink_stale,
         require_peer_credentials,
@@ -307,6 +308,9 @@ pub fn addService(b: *std.Build, options: Options) Service {
         facts.redirects,
         facts.ipc_metadata,
         facts.peer_credentials,
+        // Windows: fast_http's named pipe (zig/backends/windows_pipe.zig)
+        // reports peers; ipc_unixsocket has no Windows listener.
+        std.mem.eql(u8, backend, "fast_http") or std.mem.eql(u8, backend, "ipc_unixsocket_http"),
         facts.static_files,
         lua_runtime,
         hybrid_profile,

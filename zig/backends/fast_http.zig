@@ -5,6 +5,9 @@ const proto = @import("meteorite_protocol");
 const http_date = @import("../server/http_date.zig");
 const peer_addr = @import("peer_addr.zig");
 const unix_listen = @import("unix_listen.zig");
+/// Windows: the local listener is a named pipe relayed to a loopback socket
+/// (zig/backends/windows_pipe.zig, docs/unix-socket.md "Windows").
+const windows_pipe = @import("windows_pipe.zig");
 const event_poller = @import("../server/event_poller.zig");
 const read_timeout = @import("read_timeout.zig");
 
@@ -83,7 +86,8 @@ pub const ListenConfig = struct {
     port: u16 = 8080,
     /// Listen on host:port. False needs `unix_path`.
     tcp: bool = true,
-    /// Also (or only) listen on this Unix-domain socket (docs/unix-socket.md).
+    /// Also (or only) listen on this Unix-domain socket (docs/unix-socket.md);
+    /// on Windows, a named pipe path (`\\.\pipe\name`).
     unix_path: []const u8 = "",
     unix_mode: []const u8 = "0600",
     /// Replace a stale socket left at `unix_path` (never a live one or another file).
@@ -92,15 +96,22 @@ pub const ListenConfig = struct {
 };
 
 /// One or two listeners: TCP and/or a Unix-domain socket, serving the same
-/// routes. `inner` is the first of them.
+/// routes. `inner` is the first of them. On Windows the local listener is the
+/// named pipe's relay socket (`pipe`), which the pipe listener owns.
 pub const Server = struct {
     io: Io,
     inner: Io.net.Server,
     inner_is_unix: bool = false,
     unix: ?Io.net.Server = null,
     unix_path: []const u8 = "",
+    pipe: if (windows_pipe.supported) ?*windows_pipe.Listener else void = if (windows_pipe.supported) null else {},
 
     pub fn deinit(self: *Server) void {
+        if (comptime windows_pipe.supported) {
+            if (!self.inner_is_unix) self.inner.deinit(self.io);
+            if (self.pipe) |local| local.close();
+            return;
+        }
         if (self.inner_is_unix) unix_listen.close(self.io, &self.inner, self.unix_path) else self.inner.deinit(self.io);
         if (self.unix) |*listener| unix_listen.close(self.io, listener, self.unix_path);
     }
@@ -141,6 +152,9 @@ pub const Request = struct {
     peer: ?proto.Peer = null,
     /// Accepted from the Unix socket: the peer credential policy applies.
     from_unix: bool = false,
+    /// Windows: accepted from the pipe relay; the relay preamble (the
+    /// client's identity) comes before the first request.
+    relay_pending: bool = false,
     timeout: read_timeout.State = .{},
 
     pub fn close(self: *Request, io: Io) void {
@@ -153,6 +167,7 @@ pub const Request = struct {
 };
 
 pub fn listen(config: ListenConfig) !Server {
+    if (comptime windows_pipe.supported) return listenWindows(config);
     const unix_options: unix_listen.Options = .{ .path = config.unix_path, .mode = config.unix_mode, .unlink_stale = config.unlink_stale };
     if (!config.tcp) {
         if (config.unix_path.len == 0) return error.NoListener;
@@ -168,6 +183,25 @@ pub fn listen(config: ListenConfig) !Server {
             server.inner.deinit(config.io);
             return err;
         };
+        server.unix_path = config.unix_path;
+    }
+    return server;
+}
+
+/// Windows: TCP and/or the named pipe (its relay socket is what the accept
+/// loop polls).
+fn listenWindows(config: ListenConfig) !Server {
+    if (!config.tcp and config.unix_path.len == 0) return error.NoListener;
+    const local: ?*windows_pipe.Listener = if (config.unix_path.len > 0)
+        try windows_pipe.listen(config.io, .{ .path = config.unix_path, .mode = config.unix_mode })
+    else
+        null;
+    errdefer if (local) |pipe| pipe.close();
+    if (!config.tcp) return .{ .io = config.io, .inner = local.?.relay, .inner_is_unix = true, .unix_path = config.unix_path, .pipe = local };
+    const address = Io.net.IpAddress.parse(config.host, config.port) catch unreachable;
+    var server: Server = .{ .io = config.io, .inner = try address.listen(config.io, .{ .reuse_address = true }), .pipe = local };
+    if (local) |pipe| {
+        server.unix = pipe.relay;
         server.unix_path = config.unix_path;
     }
     return server;
@@ -195,13 +229,37 @@ pub fn acceptFrom(server: *Server, req: *Request, index: usize) !void {
     proto.inc(&counters.total_connections);
     if (from_unix) {
         req.from_unix = true;
-        if (unix_listen.peerCredentials(req.stream)) |credentials| {
+        if (comptime windows_pipe.supported) {
+            // The worker reads who the pipe client is (`receiveRelayPreamble`).
+            req.relay_pending = true;
+        } else if (unix_listen.peerCredentials(req.stream)) |credentials| {
             req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
         }
     } else {
         peer_addr.capture(req.stream, &req.remote_addr_storage, &req.remote_addr_len);
     }
     rebind(req, server.io);
+}
+
+/// Windows: reads the preamble the pipe relay writes before the client's
+/// bytes (zig/backends/windows_pipe.zig): the process secret, then the
+/// client's pid, user SID and whether it is the server's user. A connection
+/// to the relay port without the secret did not come through the pipe: it is
+/// closed unanswered.
+fn receiveRelayPreamble(req: *Request) !void {
+    req.relay_pending = false;
+    const r = &req.reader.interface;
+    var head: [windows_pipe.header_len]u8 = undefined;
+    r.readSliceAll(&head) catch return error.HttpConnectionClosing;
+    const decoded = windows_pipe.decodeHeader(&head, &windows_pipe.secret) orelse {
+        proto.inc(&counters.unauthorized_peers);
+        return error.HttpConnectionClosing;
+    };
+    var identity: proto.Peer = .{ .pid = decoded.pid, .same_user = decoded.same_user };
+    if (decoded.sid_len > identity.sid_storage.len) return error.HttpConnectionClosing;
+    r.readSliceAll(identity.sid_storage[0..decoded.sid_len]) catch return error.HttpConnectionClosing;
+    identity.sid_len = decoded.sid_len;
+    req.peer = identity;
 }
 
 /// The peer's credentials over the Unix socket; null over TCP.
@@ -271,6 +329,9 @@ pub fn receiveHead(req: *Request) !void {
     req.has_chunked_encoding = false;
     req.keep_alive = true;
 
+    if (comptime windows_pipe.supported) {
+        if (req.relay_pending) try receiveRelayPreamble(req);
+    }
     timed.beginHead(req);
     defer timed.endHead(req);
     // The whole head is buffered before it is parsed, and consumed after:
