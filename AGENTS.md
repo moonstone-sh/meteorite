@@ -422,10 +422,13 @@ The release smoke test (`fixtures/tests/release-smoke.sh`) verifies:
 ```bash
 # Run fixture partitures from their own project root and expose the narrow
 # `meteorite.ballad` facade separately from Meteorite's runtime modules.
-root="$PWD"
-cd fixtures/apps/basic-service
-LUA_PATH="$root/src/ballad_plugin/?.lua;$root/src/ballad_plugin/?/init.lua;$root/src/?.lua;$root/src/?/init.lua;$root/../ballad/.moonstone/env/share/lua/5.1/?.lua;$root/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;$root/../ballad/src/?.lua;$root/../ballad/src/?/init.lua;;" \
-  luajit "$root/../ballad/src/main.lua" play partiture.lua
+# tests/support/lua-env.sh runs the sibling ../ballad on its own synced
+# interpreter (moon sync there first) and the CLI on this project's; it
+# assumes no Lua version.
+ROOT="$PWD"
+source tests/support/lua-env.sh
+(cd fixtures/apps/basic-service && run_ballad play partiture.lua)
+run_meteorite_lua src/cli/main.lua invoke fixtures/apps/hybrid-demo/src/main.lua GET /
 ```
 
 ### Fixture Conventions

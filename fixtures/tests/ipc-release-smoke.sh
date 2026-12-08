@@ -7,7 +7,7 @@ if command -v pkg-config >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LUA_PROJECT_PATH="${ROOT}/src/ballad_plugin/?.lua;${ROOT}/src/ballad_plugin/?/init.lua;${ROOT}/src/?.lua;${ROOT}/src/?/init.lua;${ROOT}/../ballad/dist/ballad/libexec/ballad/lua/?.lua;${ROOT}/../ballad/dist/ballad/libexec/ballad/lua/?/init.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;${ROOT}/../ballad/src/?.lua;${ROOT}/../ballad/src/?/init.lua;;"
+source "$ROOT/tests/support/lua-env.sh"
 
 cd "$ROOT"
 source "$(dirname "${BASH_SOURCE[0]}")/cleanup.sh"
@@ -32,7 +32,7 @@ rm -f "$SOCK" "$BUILD_LOG" "$SERVER_LOG"
 moon --orbit ipc-native-service sync --update >/tmp/meteorite-ipc-native-release-sync.log
 (
   cd "$ROOT/fixtures/apps/ipc-native-service"
-  LUA_PATH="$LUA_PROJECT_PATH" luajit "$ROOT/../ballad/src/main.lua" play partiture.lua
+  run_ballad play partiture.lua
 ) >"$BUILD_LOG" 2>&1 || {
   cat "$BUILD_LOG" >&2
   exit 1

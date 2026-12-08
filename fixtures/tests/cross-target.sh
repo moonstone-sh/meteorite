@@ -7,7 +7,7 @@ if command -v pkg-config >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LUA_PROJECT_PATH="${ROOT}/src/ballad_plugin/?.lua;${ROOT}/src/ballad_plugin/?/init.lua;${ROOT}/src/?.lua;${ROOT}/src/?/init.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;${ROOT}/../ballad/src/?.lua;${ROOT}/../ballad/src/?/init.lua;;"
+source "$ROOT/tests/support/lua-env.sh"
 TARGET="${METEORITE_CROSS_TARGET:-aarch64-linux-gnu}"
 ZIG_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-/tmp/zig-cache-meteorite-cross}"
 
@@ -86,7 +86,6 @@ rm -rf fixtures/apps/hybrid-demo/dist/release fixtures/apps/hybrid-demo/.meteori
 BALLAD_LOG="${TMPDIR:-/tmp}/meteorite-cross-target-ballad.log"
 if ! (
   cd "$ROOT/fixtures/apps/hybrid-demo"
-  LUA_PATH="$LUA_PROJECT_PATH" \
   PATH="$CMODULE_FIXTURE_DIR/bin:$PATH" \
   METEORITE_CROSS_TARGET="$TARGET" \
   METEORITE_CMODULE_SOURCE="$CMODULE_FIXTURE_DIR/mockcmodule.tar.gz" \
@@ -94,7 +93,7 @@ if ! (
   METEORITE_LUA_SOURCE="$LUA_SOURCE_ARCHIVE" \
   METEORITE_LUA_SOURCE_KIND="puc_lua_source" \
   ZIG_GLOBAL_CACHE_DIR="$ZIG_CACHE_DIR" \
-    luajit "$ROOT/../ballad/src/main.lua" play partiture-cross-target.lua
+    run_ballad play partiture-cross-target.lua
 ) >"$BALLAD_LOG" 2>&1; then
   echo "cross-target: Ballad release failed; captured output follows:" >&2
   cat "$BALLAD_LOG" >&2
