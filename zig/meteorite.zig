@@ -289,16 +289,15 @@ pub fn compile(comptime spec: anytype) type {
                 return true;
             }
 
-            fn dequeue(io: Io) backend.Request {
+            /// The next queued connection; null once shutting down with
+            /// nothing queued.
+            fn dequeue(io: Io) ?backend.Request {
                 mutex.lockUncancelable(io);
                 defer mutex.unlock(io);
                 while (depth == 0 and !shutting_down.load(.acquire)) {
                     available.waitUncancelable(io, &mutex);
                 }
-                if (depth == 0) {
-                    // Shutdown signaled with empty queue — return a dummy that will be closed
-                    return backend.Request{ .stream = undefined };
-                }
+                if (depth == 0) return null; // shutting down, nothing queued
                 const request = queue[head];
                 head = (head + 1) % queue_limit;
                 depth -= 1;
@@ -309,7 +308,11 @@ pub fn compile(comptime spec: anytype) type {
             fn poolWorker(io: Io) void {
                 while (true) {
                     if (shutting_down.load(.acquire)) return;
-                    var request = dequeue(io);
+                    // A woken worker used to close a placeholder request
+                    // with an undefined socket here: EBADF, which Io.Threaded
+                    // treats as a use-after-free (a panic in Debug builds;
+                    // in release, a close of whatever that number was).
+                    var request = dequeue(io) orelse return;
                     if (shutting_down.load(.acquire)) {
                         request.close(io);
                         return;
