@@ -26,7 +26,10 @@ pub const Options = struct {
     lua_root: []const u8 = ".moonstone/env/libexec/lua",
     hybrid_profile: []const u8 = "default",
     backend: []const u8 = "fast_http",
-    fast_http_strategy: []const u8 = "threaded_probe",
+    /// threaded_probe, pool or event_loop. Null: the backend's default,
+    /// `event_loop` for ipc_unixsocket_http (measured in
+    /// docs/ipc-unix-socket.md), `threaded_probe` for fast_http.
+    fast_http_strategy: ?[]const u8 = null,
     fast_http_workers: u16 = 0,
     fast_http_queue: u16 = 1024,
     /// std_http: how long a read waits for the client (0: forever).
@@ -77,6 +80,16 @@ pub fn backendFacts(name: []const u8) ?BackendFacts {
         if (std.mem.eql(u8, name, field.name)) return @field(backend_facts, field.name);
     }
     return null;
+}
+
+/// The fast_http strategy a backend gets without -Dfast-http-strategy.
+pub fn defaultStrategy(backend: []const u8) []const u8 {
+    return if (std.mem.eql(u8, backend, "ipc_unixsocket_http")) "event_loop" else "threaded_probe";
+}
+
+test defaultStrategy {
+    try std.testing.expectEqualStrings("event_loop", defaultStrategy("ipc_unixsocket_http"));
+    try std.testing.expectEqualStrings("threaded_probe", defaultStrategy("fast_http"));
 }
 
 pub const Service = struct {
@@ -175,7 +188,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
     const lua_root = options.lua_root;
     const hybrid_profile = options.hybrid_profile;
     const backend = options.backend;
-    const fast_http_strategy = options.fast_http_strategy;
+    const fast_http_strategy = options.fast_http_strategy orelse defaultStrategy(backend);
     const fast_http_workers = options.fast_http_workers;
     const fast_http_queue = options.fast_http_queue;
     const benchmark_instrumentation = options.benchmark_instrumentation;

@@ -46,6 +46,9 @@ pub const State = struct {
     deadline: ?Io.Timestamp = null,
     /// A read ran out of time: later reads fail at once.
     timed_out: bool = false,
+    /// The socket is known to be readable (the event loop just reported it):
+    /// the next read needs no poll first.
+    known_readable: bool = false,
 };
 
 pub const Phase = enum {
@@ -88,6 +91,11 @@ pub fn Timed(comptime Request: type, comptime settings: *const Timeouts) type {
             req.timeout.deadline = null;
         }
 
+        /// The socket was just reported readable: skip the next poll.
+        pub fn readable(req: *Request) void {
+            req.timeout.known_readable = true;
+        }
+
         pub fn timedOut(req: *const Request) bool {
             return req.timeout.timed_out;
         }
@@ -124,6 +132,11 @@ pub fn Timed(comptime Request: type, comptime settings: *const Timeouts) type {
         fn waitReadable(req: *Request) error{ReadFailed}!void {
             const state = &req.timeout;
             if (state.timed_out) return error.ReadFailed;
+            if (state.known_readable) {
+                state.known_readable = false;
+                if (state.phase == .idle) startHead(req);
+                return;
+            }
             // null: nothing to bound; -1: wait for readability without limit
             // (to start the head's clock at its first byte).
             const wait_ms: ?i32 = switch (state.phase) {

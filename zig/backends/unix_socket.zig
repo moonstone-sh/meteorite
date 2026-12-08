@@ -188,6 +188,8 @@ pub fn park(req: *Request) Parked {
 pub fn unpark(req: *Request, parked: *const Parked, io: Io) void {
     req.* = Request{ .stream = parked.stream, .peer = parked.peer, .request_count = parked.request_count };
     rebind(req, io);
+    // The event loop unparks a connection when it became readable.
+    timed.readable(req);
 }
 
 /// Bytes received and not handled yet (pipelined frames).

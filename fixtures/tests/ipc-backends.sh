@@ -463,6 +463,8 @@ info = json.load(open(sys.argv[1]))
 assert info["backend"] == "ipc_unixsocket_http", info
 assert info["transport"] == "unix", info
 assert info["protocol"] == "http/1.1", info
+# Without -Dfast-http-strategy the alias runs on the event loop.
+assert info["connection_strategy"] == "fast_http_event_loop", info
 cap = info["capabilities"]
 assert cap["http_headers"] is True, cap
 assert cap["cors"] is True, cap
@@ -481,10 +483,10 @@ kill "$http_pid" 2>/dev/null || true
 wait "$http_pid" 2>/dev/null || true
 
 # Peer credential policy on the alias (Linux and macOS report credentials).
-build_http_peer() { # binary uid
+build_http_peer() { # binary uid [extra args]
   zig build install-server \
     -Dmode=release-hybrid \
-    -Dbackend=ipc_unixsocket_http \
+    -Dbackend=ipc_unixsocket_http "${@:3}" \
     -Dgraph-input=fixtures/apps/ipc-unixsocket-http-service/src/main.lua \
     -Dgraph-output="$HTTP_GRAPH" \
     -Dunix-socket-path="$HTTP_SOCK" "${target_args[@]}" \
@@ -504,10 +506,13 @@ start_http() { # binary log
 }
 
 my_uid="$(id -u)"
-build_http_peer "$OUT/http-peer-allowed" "$my_uid"
+# An explicit -Dfast-http-strategy wins over the alias default.
+build_http_peer "$OUT/http-peer-allowed" "$my_uid" -Dfast-http-strategy=pool
 start_http "$OUT/http-peer-allowed" "$OUT/http-peer-allowed.log"
 test "$(curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/health)" = "ok"
-curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/__meteorite/info | grep -q '"peer_credentials":true'
+curl --unix-socket "$HTTP_SOCK" -fsS http://localhost/__meteorite/info >"$OUT/http-peer-info.json"
+grep -q '"peer_credentials":true' "$OUT/http-peer-info.json"
+grep -q '"connection_strategy":"fast_http_pool"' "$OUT/http-peer-info.json"
 kill "$http_pid" 2>/dev/null || true
 wait "$http_pid" 2>/dev/null || true
 
