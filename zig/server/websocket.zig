@@ -1,4 +1,4 @@
-//! WebSocket protocol core (RFC 6455), server role, backend-neutral.
+//! WebSocket protocol core (RFC 6455), server and client roles, backend-neutral.
 //!
 //! Pure functions and small state machines with no I/O, so every connection
 //! strategy (thread per connection, pool, event loop) shares one implementation:
@@ -11,6 +11,9 @@
 //! - `Assembler`: joins fragments into messages, enforces the message limit,
 //!   interleaves control frames, and validates UTF-8 for text messages.
 //! - `writeHeader`, `closePayload`, `parseClose`: building server frames.
+//! - Client role (`ws_client.zig`): `parseFrameHeader(.., .client)` (server
+//!   frames are never masked), `writeMaskedHeader`, `writeUpgradeRequest`
+//!   and `validateUpgradeResponse`.
 //!
 //! No extensions (permessage-deflate) and no subprotocol negotiation yet.
 const std = @import("std");
@@ -143,6 +146,8 @@ pub const FrameError = error{
     BadControlFrame,
     /// Client frame without a mask. Close 1002.
     UnmaskedClientFrame,
+    /// Server frame with a mask (client role). Close 1002.
+    MaskedServerFrame,
     /// 64-bit length with the high bit set, or a non-minimal length. Close 1002.
     BadLength,
     /// Payload over the configured frame limit. Close 1009.
@@ -158,9 +163,19 @@ pub fn closeCodeFor(err: anyerror) u16 {
     };
 }
 
+/// Which end of the connection this is: a server reads masked frames and
+/// writes unmasked ones, a client the other way round (§5.1).
+pub const Role = enum { server, client };
+
 /// Parses a client frame header from the start of `buf`. Returns null when more
 /// bytes are needed (at most 14 are ever required).
 pub fn parseHeader(buf: []const u8, max_frame_bytes: u64) FrameError!?FrameHeader {
+    return parseFrameHeader(buf, max_frame_bytes, .server);
+}
+
+/// Parses the header of a frame received by `role`: a server requires masked
+/// frames, a client refuses them (`MaskedServerFrame`, close 1002).
+pub fn parseFrameHeader(buf: []const u8, max_frame_bytes: u64, role: Role) FrameError!?FrameHeader {
     if (buf.len < 2) return null;
     const b0 = buf[0];
     const b1 = buf[1];
@@ -172,7 +187,10 @@ pub fn parseHeader(buf: []const u8, max_frame_bytes: u64) FrameError!?FrameHeade
     }
     const fin = b0 & 0x80 != 0;
     const masked = b1 & 0x80 != 0;
-    if (!masked) return error.UnmaskedClientFrame;
+    switch (role) {
+        .server => if (!masked) return error.UnmaskedClientFrame,
+        .client => if (masked) return error.MaskedServerFrame,
+    }
     var len: u64 = b1 & 0x7F;
     var pos: usize = 2;
     if (len == 126) {
@@ -187,12 +205,14 @@ pub fn parseHeader(buf: []const u8, max_frame_bytes: u64) FrameError!?FrameHeade
         pos += 8;
     }
     if (opcode.isControl() and (!fin or len > 125)) return error.BadControlFrame;
-    if (buf.len < pos + 4) return null;
-    var mask: [4]u8 = undefined;
-    @memcpy(&mask, buf[pos..][0..4]);
-    pos += 4;
+    var mask: [4]u8 = .{ 0, 0, 0, 0 };
+    if (masked) {
+        if (buf.len < pos + 4) return null;
+        @memcpy(&mask, buf[pos..][0..4]);
+        pos += 4;
+    }
     if (len > max_frame_bytes) return error.FrameTooBig;
-    return .{ .fin = fin, .opcode = opcode, .masked = true, .mask = mask, .payload_len = len, .header_len = pos };
+    return .{ .fin = fin, .opcode = opcode, .masked = masked, .mask = mask, .payload_len = len, .header_len = pos };
 }
 
 /// XORs `data` in place with the mask; `offset` is how many payload bytes of
@@ -215,6 +235,83 @@ pub fn writeHeader(buffer: *[10]u8, opcode: Opcode, fin: bool, payload_len: u64)
     buffer[1] = 127;
     std.mem.writeInt(u64, buffer[2..10], payload_len, .big);
     return buffer[0..10];
+}
+
+/// A client frame header: mask bit set, followed by the masking key. `buffer`
+/// needs 14 bytes. The payload must be masked with `mask` (`unmask` does both).
+pub fn writeMaskedHeader(buffer: *[14]u8, opcode: Opcode, fin: bool, payload_len: u64, mask: [4]u8) []const u8 {
+    var plain: [10]u8 = undefined;
+    const head = writeHeader(&plain, opcode, fin, payload_len);
+    @memcpy(buffer[0..head.len], head);
+    buffer[1] |= 0x80;
+    @memcpy(buffer[head.len..][0..4], &mask);
+    return buffer[0 .. head.len + 4];
+}
+
+// ------------------------------------------------------------ client handshake
+
+/// The opening handshake of a client (§4.1). `key` is 16 random bytes in
+/// base64; `host` is the Host header value; `extra` holds the caller's
+/// headers as complete `name: value\r\n` lines (already checked).
+pub fn writeUpgradeRequest(buffer: []u8, host: []const u8, target: []const u8, key: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(
+        buffer,
+        "GET {s} HTTP/1.1\r\nhost: {s}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {s}\r\nsec-websocket-version: 13\r\n{s}\r\n",
+        .{ target, host, key, extra },
+    );
+}
+
+/// Where the response head ends (the index after its blank line), or null
+/// while more bytes are needed.
+pub fn findHeadEnd(buf: []const u8) ?usize {
+    const at = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return null;
+    return at + 4;
+}
+
+pub const HandshakeError = error{
+    /// Not an HTTP/1.1 status line.
+    BadResponse,
+    /// A status other than 101 (`status` of `validateUpgradeResponse` says which).
+    UpgradeRefused,
+    MissingUpgrade,
+    MissingConnectionUpgrade,
+    /// Sec-WebSocket-Accept missing or not the one for our key.
+    BadAcceptKey,
+    /// The server picked an extension or subprotocol this client never offered.
+    UnexpectedExtension,
+};
+
+/// Checks a server's handshake response head (status line and headers, the
+/// blank line included or not). `status` is set even when it is refused.
+pub fn validateUpgradeResponse(head: []const u8, key: []const u8, status: *u16) HandshakeError!void {
+    status.* = 0;
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const status_line = lines.next() orelse return error.BadResponse;
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") or status_line.len < 12) return error.BadResponse;
+    status.* = std.fmt.parseInt(u16, status_line[9..12], 10) catch return error.BadResponse;
+    if (status.* != 101) return error.UpgradeRefused;
+    var upgrade = false;
+    var connection = false;
+    var accept_ok = false;
+    const expected = acceptKey(key);
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadResponse;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            upgrade = headerHasToken(value, "websocket");
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            connection = headerHasToken(value, "upgrade");
+        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-accept")) {
+            accept_ok = std.mem.eql(u8, value, &expected);
+        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-extensions") or std.ascii.eqlIgnoreCase(name, "sec-websocket-protocol")) {
+            if (value.len > 0) return error.UnexpectedExtension;
+        }
+    }
+    if (!upgrade) return error.MissingUpgrade;
+    if (!connection) return error.MissingConnectionUpgrade;
+    if (!accept_ok) return error.BadAcceptKey;
 }
 
 /// Close frame payload: code then a reason, cut so the payload stays ≤ 125 bytes
@@ -455,4 +552,56 @@ test "assembler limits and UTF-8" {
     h.opcode = .continuation;
     h.fin = true;
     try testing.expectEqualStrings("é", (try b.feedFrame(h, &.{0xA9})).message.data);
+}
+
+test "client role: server frames are unmasked, masked ones refused" {
+    const h = (try parseFrameHeader(&.{ 0x81, 0x05 }, 100, .client)).?;
+    try testing.expect(!h.masked);
+    try testing.expectEqual(@as(usize, 2), h.header_len);
+    try testing.expectEqual(@as(u64, 5), h.payload_len);
+    try testing.expectError(error.MaskedServerFrame, parseFrameHeader(&.{ 0x81, 0x85, 1, 2, 3, 4 }, 100, .client));
+    try testing.expectError(error.UnmaskedClientFrame, parseFrameHeader(&.{ 0x81, 0x05 }, 100, .server));
+    try testing.expectEqual(CloseCode.protocol_error, closeCodeFor(error.MaskedServerFrame));
+    const h16 = (try parseFrameHeader(&.{ 0x82, 0x7E, 0x01, 0x00 }, 1000, .client)).?;
+    try testing.expectEqual(@as(u64, 256), h16.payload_len);
+    try testing.expectEqual(@as(usize, 4), h16.header_len);
+}
+
+test "client frames round-trip through the server parser" {
+    var buffer: [14]u8 = undefined;
+    const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    const head = writeMaskedHeader(&buffer, .text, true, 5, mask);
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d }, head);
+    var frame: [11]u8 = undefined;
+    @memcpy(frame[0..6], head);
+    @memcpy(frame[6..], "Hello");
+    unmask(frame[6..], mask, 0); // masking and unmasking are the same XOR
+    try testing.expectEqualSlices(u8, &.{ 0x7f, 0x9f, 0x4d, 0x51, 0x58 }, frame[6..]); // RFC 6455 §5.7
+    const h = (try parseHeader(&frame, 100)).?;
+    unmask(frame[h.header_len..], h.mask, 0);
+    try testing.expectEqualStrings("Hello", frame[h.header_len..]);
+    try testing.expectEqual(@as(usize, 8), writeMaskedHeader(&buffer, .binary, true, 300, mask).len);
+    try testing.expectEqual(@as(usize, 14), writeMaskedHeader(&buffer, .binary, true, 70000, mask).len);
+}
+
+test "client handshake: request and response checks" {
+    var buffer: [512]u8 = undefined;
+    const request = try writeUpgradeRequest(&buffer, "example.com:80", "/chat?x=1", "dGhlIHNhbXBsZSBub25jZQ==", "x-token: abc\r\n");
+    try testing.expect(std.mem.startsWith(u8, request, "GET /chat?x=1 HTTP/1.1\r\nhost: example.com:80\r\n"));
+    try testing.expect(std.mem.indexOf(u8, request, "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, request, "x-token: abc\r\n\r\n"));
+
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    var status: u16 = 0;
+    const good = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    try testing.expectEqual(@as(?usize, good.len), findHeadEnd(good ++ "\x81\x00"));
+    try testing.expectEqual(@as(?usize, null), findHeadEnd(good[0 .. good.len - 1]));
+    try validateUpgradeResponse(good, key, &status);
+    try testing.expectEqual(@as(u16, 101), status);
+    try testing.expectError(error.UpgradeRefused, validateUpgradeResponse("HTTP/1.1 503 Service Unavailable\r\n\r\n", key, &status));
+    try testing.expectEqual(@as(u16, 503), status);
+    try testing.expectError(error.BadAcceptKey, validateUpgradeResponse("HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: nope\r\n\r\n", key, &status));
+    try testing.expectError(error.MissingUpgrade, validateUpgradeResponse("HTTP/1.1 101 x\r\nconnection: upgrade\r\n\r\n", key, &status));
+    try testing.expectError(error.UnexpectedExtension, validateUpgradeResponse("HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n", key, &status));
+    try testing.expectError(error.BadResponse, validateUpgradeResponse("SSH-2.0\r\n\r\n", key, &status));
 }

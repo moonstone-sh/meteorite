@@ -149,6 +149,38 @@ function graph_prepare.prepare_graph(graph, output, mode)
       route.execution.requires_lua = true
     end
   end
+  -- Start-up/shutdown hooks, timers, tasks and WebSocket clients
+  -- (docs/lifecycle.md): Lua functions called outside requests, lifted or
+  -- resolved like route handlers.
+  for _, task in ipairs(graph.tasks or {}) do
+    if task.handler.kind == "inline_lua" then
+      task.handler.lifted = lifter.lift(task, {
+        output = output,
+        mode = mode,
+        out_dir = output .. "/../../lua/tasks",
+        runtime_path = ".meteorite/lua/tasks/" .. task.id .. ".lua",
+      })
+      local source = helpers.read_file(task.handler.lifted.chunk_path) or ""
+      task.capabilities = graph_prepare.scan_capabilities(source)
+      graph_prepare.validate_capability_refs(graph, task, task.capabilities)
+    elseif task.handler.kind == "lua" then
+      if flavor.variants() then
+        lua_target = lua_target or flavor.target()
+        graph_prepare.resolve_lua_variant(task, output, lua_target)
+      end
+      local source_path = task.handler.path or task.handler.module
+      if tostring(mode):match("^release") and tostring(source_path):match("^/") then
+        local source, err = helpers.read_file(source_path)
+        if not source then error("cannot package Lua task " .. tostring(source_path) .. ": " .. tostring(err)) end
+        local runtime_path = ".meteorite/lua/handlers/" .. helpers.zig_ident(task.id) .. ".lua"
+        local target = helpers.path_join(helpers.project_root_from_output(output), runtime_path)
+        helpers.mkdir_p(helpers.dirname(target))
+        helpers.write_file(target, source)
+        task.handler.source_path = source_path
+        task.handler.path = runtime_path
+      end
+    end
+  end
   -- Development servers load the project's own modules straight from src/,
   -- so a project with variant modules gets Moonstone's runtime searcher in
   -- the embedded Lua (graph.zig `lua_variant_flavor`). Releases ship those
@@ -158,6 +190,7 @@ function graph_prepare.prepare_graph(graph, output, mode)
     for _, route in ipairs(graph_nodes(graph)) do
       if route.runtime and route.runtime.requires_lua then requires_lua = true break end
     end
+    if #(graph.tasks or {}) > 0 then requires_lua = true end
     if requires_lua and graph_prepare.project_has_variants(helpers.project_root_from_output(output)) then
       graph.lua_variant_flavor = lua_target or flavor.target()
     end

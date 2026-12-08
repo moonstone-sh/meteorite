@@ -3,6 +3,7 @@
 local route = require("core.route")
 local contract = require("core.contract")
 local scope_model = require("core.scope")
+local lifecycle = require("core.lifecycle")
 
 local app_core = {}
 
@@ -136,6 +137,12 @@ end
 ---@field message fun(self: MeteoriteApp, name: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table
 ---@field ws fun(self: MeteoriteApp, path: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table WebSocket route (docs/websockets.md)
 ---@field websocket fun(self: MeteoriteApp, path: string, options_or_handler?: MeteoriteRouteOptions|MeteoriteHandler, maybe_handler?: MeteoriteHandler): table Alias of ws
+---@field on_start fun(self: MeteoriteApp, handler: function|table): table Runs once when the server listens, before it accepts connections (docs/lifecycle.md)
+---@field on_stop fun(self: MeteoriteApp, handler: function|table): table Runs once on graceful shutdown (docs/lifecycle.md)
+---@field every fun(self: MeteoriteApp, ms: integer, handler: function|table, opts?: {name?: string, data?: string, delay_ms?: integer}): table Repeating timer from start-up (docs/lifecycle.md)
+---@field after fun(self: MeteoriteApp, ms: integer, handler: function|table, opts?: {name?: string, data?: string}): table One-shot timer from start-up (docs/lifecycle.md)
+---@field task fun(self: MeteoriteApp, name: string, handler: function|table): table A named task for ctx:after / ctx:every (docs/lifecycle.md)
+---@field ws_client fun(self: MeteoriteApp, name: string, options_or_handler: table|function, handler?: function|table): table Handler and limits of outgoing WebSockets opened with ctx:ws_connect (docs/websockets.md)
 ---@field use fun(self: MeteoriteApp, plugin_or_middleware: table|function, options?: table): MeteoriteApp
 ---@field mount fun(self: MeteoriteApp, prefix: string, options_or_fn?: table|function, maybe_fn?: function): MeteoriteApp
 ---@field scope fun(self: MeteoriteApp, prefix: string, options_or_fn?: table|function, maybe_fn?: function): MeteoriteApp
@@ -280,6 +287,38 @@ end
 --- Alias of app:ws.
 function App:websocket(path, options, handler)
   return self:ws(path, options, handler)
+end
+
+--- Runs once when the server listens (after its listeners are bound, before
+--- it accepts connections). docs/lifecycle.md
+function App:on_start(handler)
+  return lifecycle.on_start(self, handler)
+end
+
+--- Runs once on graceful shutdown (SIGINT/SIGTERM). docs/lifecycle.md
+function App:on_stop(handler)
+  return lifecycle.on_stop(self, handler)
+end
+
+--- A repeating timer that starts with the server. docs/lifecycle.md
+function App:every(ms, handler, opts)
+  return lifecycle.every(self, ms, handler, opts)
+end
+
+--- A one-shot timer that starts with the server. docs/lifecycle.md
+function App:after(ms, handler, opts)
+  return lifecycle.after(self, ms, handler, opts)
+end
+
+--- A named task: `ctx:after(ms, name)` / `ctx:every(ms, name)` run it.
+function App:task(name, handler)
+  return lifecycle.task(self, name, handler)
+end
+
+--- The handler and limits of outgoing WebSockets opened with
+--- `ctx:ws_connect(name, url)`. Events have the shape of app:ws events.
+function App:ws_client(name, options, handler)
+  return lifecycle.ws_client(self, name, options, handler, websocket_spec)
 end
 
 ---@param name string

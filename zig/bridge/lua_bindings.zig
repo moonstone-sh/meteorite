@@ -1159,6 +1159,161 @@ pub fn l_publish(L: ?*c.lua_State) callconv(.c) c_int {
     return 1;
 }
 
+// --- Timers, tasks and outgoing WebSockets (docs/lifecycle.md) ---------
+// Process-wide services: they do not depend on the calling context, so they
+// work from routes, WebSocket events, hooks, timers and client events alike.
+
+fn currentServices(L: ?*c.lua_State, comptime what: []const u8) *const lua_vtable.Services {
+    return lua_vtable.services orelse {
+        _ = luaError(L, what ++ ": not available here (no running server)", .{});
+        unreachable;
+    };
+}
+
+fn luaMilliseconds(L: ?*c.lua_State, index: c_int, comptime what: []const u8) u32 {
+    const is_number = c.lua_isnumber(L, index) != 0 and c.lua_type(L, index) == c.LUA_TNUMBER;
+    const value: f64 = if (is_number) lua_abi.toNumber(L, index) else -1;
+    if (!is_number or !std.math.isFinite(value) or value < 0 or value > 2147483647) {
+        _ = luaError(L, what ++ ": expected milliseconds between 0 and 2147483647", .{});
+        unreachable;
+    }
+    return @intFromFloat(value);
+}
+
+fn luaId(L: ?*c.lua_State, index: c_int, comptime what: []const u8) u64 {
+    const is_number = c.lua_type(L, index) == c.LUA_TNUMBER;
+    const value: i64 = if (is_number) @intCast(lua_abi.toInteger(L, index)) else -1;
+    if (value < 0) {
+        _ = luaError(L, what ++ ": expected an id (integer)", .{});
+        unreachable;
+    }
+    return @intCast(value);
+}
+
+fn scheduleTask(L: ?*c.lua_State, repeating: bool) c_int {
+    const what = if (repeating) "ctx:every" else "ctx:after";
+    const services = currentServices(L, "ctx:after/every");
+    const ms = luaMilliseconds(L, 2, "ctx:after/every");
+    if (repeating and ms == 0) return luaError(L, "{s}: the interval must be at least 1 ms", .{what});
+    const name = luaString(L, 3) orelse return luaError(L, "{s}: expected a task name (app:task)", .{what});
+    const data = if (c.lua_isnoneornil(L, 4)) "" else luaString(L, 4) orelse return luaError(L, "{s}: data must be a string", .{what});
+    const id = services.after(ms, if (repeating) ms else 0, name, data) catch |err| {
+        if (err == error.UnknownTask) return luaError(L, "{s}: no task named '{s}' (declare it with app:task)", .{ what, name });
+        return luaError(L, "{s} failed: {s}", .{ what, @errorName(err) });
+    };
+    c.lua_pushinteger(L, @intCast(id));
+    return 1;
+}
+
+/// ctx:after(ms, task_name[, data]) -> timer id
+pub fn l_after(L: ?*c.lua_State) callconv(.c) c_int {
+    return scheduleTask(L, false);
+}
+
+/// ctx:every(ms, task_name[, data]) -> timer id
+pub fn l_every(L: ?*c.lua_State) callconv(.c) c_int {
+    return scheduleTask(L, true);
+}
+
+/// ctx:cancel(timer_id) -> true when it was pending or running
+pub fn l_cancel(L: ?*c.lua_State) callconv(.c) c_int {
+    const services = currentServices(L, "ctx:cancel");
+    c.lua_pushboolean(L, if (services.cancel(luaId(L, 2, "ctx:cancel"))) 1 else 0);
+    return 1;
+}
+
+const max_pairs = 32;
+
+/// Reads `{ [string] = string }` at `table_index`'s field `field` into `out`.
+fn stringPairs(L: ?*c.lua_State, table_index: c_int, field: [:0]const u8, out: *[max_pairs]lua_vtable.Pair, comptime what: []const u8) usize {
+    _ = c.lua_getfield(L, table_index, field.ptr);
+    defer c.lua_pop(L, 1);
+    if (c.lua_isnil(L, -1)) return 0;
+    if (!c.lua_istable(L, -1)) {
+        _ = luaError(L, what ++ ": {s} must be a table of strings", .{field});
+        unreachable;
+    }
+    const index = c.lua_gettop(L);
+    var n: usize = 0;
+    c.lua_pushnil(L);
+    while (c.lua_next(L, index) != 0) {
+        if (c.lua_type(L, -2) != c.LUA_TSTRING or c.lua_isstring(L, -1) == 0) {
+            _ = luaError(L, what ++ ": {s} must map strings to strings", .{field});
+            unreachable;
+        }
+        if (n == max_pairs) {
+            _ = luaError(L, what ++ ": at most 32 entries in {s}", .{field});
+            unreachable;
+        }
+        // Keys and values stay referenced by the table, which stays on the
+        // stack until this binding returns.
+        out[n] = .{ .key = luaString(L, -2).?, .value = luaString(L, -1).? };
+        n += 1;
+        c.lua_pop(L, 1);
+    }
+    return n;
+}
+
+/// ctx:ws_connect(client_name, url[, { headers = {...}, state = {...} }])
+/// -> id, or nil and a reason ("too many connections", "shutting down")
+pub fn l_ws_connect(L: ?*c.lua_State) callconv(.c) c_int {
+    const services = currentServices(L, "ctx:ws_connect");
+    const name = luaString(L, 2) orelse return luaError(L, "ctx:ws_connect: expected a client name (app:ws_client)", .{});
+    const url = luaString(L, 3) orelse return luaError(L, "ctx:ws_connect: expected a ws:// URL", .{});
+    var headers: [max_pairs]lua_vtable.Pair = undefined;
+    var state: [max_pairs]lua_vtable.Pair = undefined;
+    var header_count: usize = 0;
+    var state_count: usize = 0;
+    if (!c.lua_isnoneornil(L, 4)) {
+        if (!c.lua_istable(L, 4)) return luaError(L, "ctx:ws_connect: options must be a table", .{});
+        header_count = stringPairs(L, 4, "headers", &headers, "ctx:ws_connect");
+        // Pushed values must stay alive: keep the options table referenced.
+        state_count = stringPairs(L, 4, "state", &state, "ctx:ws_connect");
+    }
+    const id = services.ws_connect(name, url, headers[0..header_count], state[0..state_count]) catch |err| switch (err) {
+        error.TooManyConnections => {
+            c.lua_pushnil(L);
+            _ = c.lua_pushstring(L, "too many connections");
+            return 2;
+        },
+        error.ShuttingDown => {
+            c.lua_pushnil(L);
+            _ = c.lua_pushstring(L, "shutting down");
+            return 2;
+        },
+        error.UnknownClient => return luaError(L, "ctx:ws_connect: no WebSocket client named '{s}' (declare it with app:ws_client)", .{name}),
+        error.TlsUnsupported => return luaError(L, "ctx:ws_connect: wss:// is not supported (no TLS); use ws://", .{}),
+        error.BadUrl => return luaError(L, "ctx:ws_connect: not a ws:// URL: {s}", .{url[0..@min(url.len, 128)]}),
+        else => return luaError(L, "ctx:ws_connect failed: {s}", .{@errorName(err)}),
+    };
+    c.lua_pushinteger(L, @intCast(id));
+    return 1;
+}
+
+/// ctx:ws_send(id, data[, "text"|"binary"]) -> true, or false and "closed"
+pub fn l_ws_send_to(L: ?*c.lua_State) callconv(.c) c_int {
+    const services = currentServices(L, "ctx:ws_send");
+    const id = luaId(L, 2, "ctx:ws_send");
+    const data = luaString(L, 3) orelse return luaError(L, "ctx:ws_send: expected a string", .{});
+    const sent = services.ws_send(id, luaIsBinary(L, 4), data) catch |err| switch (err) {
+        error.MessageTooBig => return luaError(L, "ctx:ws_send: message larger than max_message_bytes", .{}),
+        else => return pushClosed(L, "closed"),
+    };
+    if (!sent) return pushClosed(L, "closed");
+    c.lua_pushboolean(L, 1);
+    return 1;
+}
+
+/// ctx:ws_close(id[, code[, reason]]) -> true when that WebSocket was open
+pub fn l_ws_close_to(L: ?*c.lua_State) callconv(.c) c_int {
+    const services = currentServices(L, "ctx:ws_close");
+    const id = luaId(L, 2, "ctx:ws_close");
+    const code: u16 = if (c.lua_isnumber(L, 3) != 0) @intCast(@max(0, @min(65535, lua_abi.toInteger(L, 3)))) else 1000;
+    const closed = services.ws_close(id, code, luaString(L, 4) orelse "") catch |err| return luaError(L, "ctx:ws_close failed: {s}", .{@errorName(err)});
+    c.lua_pushboolean(L, if (closed) 1 else 0);
+    return 1;
+}
+
 // --- Streaming and Server-Sent Events (docs/streaming.md) ----------------
 // Writes return true, or false and "closed" once the client has gone away,
 // so producer loops can stop; other failures raise.

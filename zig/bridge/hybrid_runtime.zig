@@ -8,6 +8,7 @@ const lua_context = @import("lua_context.zig");
 const lua_response = @import("lua_response.zig");
 const lua_bench_stats = @import("bridge/lua_bench_stats");
 const lua_bindings = @import("lua_bindings.zig");
+const lua_task = @import("lua_task.zig");
 
 const LUA_OK = lua_abi.LUA_OK;
 const pcall = lua_abi.pcall;
@@ -24,6 +25,13 @@ pub const HybridLuaRuntime = struct {
     pub const lua_handler_ref_strategy = "load_per_request";
     pub const capability_store_strategy = "process_shared_zig_debug_store";
     pub const require_cache_strategy = "per_request_lua_package_loaded";
+
+    /// Timers, tasks and outgoing WebSockets for Lua (docs/lifecycle.md).
+    pub const Services = lua_vtable.Services;
+    pub const Pair = lua_vtable.Pair;
+    pub fn installServices(services: *const Services) void {
+        lua_vtable.services = services;
+    }
 
     pub fn snapshotStats() LuaStats {
         return snapshotLuaStats();
@@ -86,6 +94,18 @@ pub const HybridLuaRuntime = struct {
             try lua_vtable.current_vtable.?.text(lua_vtable.current_ctx.?, 204, "");
             c.lua_pop(L, 1);
         }
+    }
+
+    /// Lifecycle tasks (docs/lifecycle.md), each on a fresh state.
+    pub fn callTask(comptime handler: anytype, ctx: anytype) !void {
+        incLua(&lua_stats.stats.lua_state_reuse_misses);
+        const L = c.luaL_newstate() orelse return error.LuaOutOfMemory;
+        incLua(&lua_stats.stats.lua_states_created);
+        defer c.lua_close(L);
+        c.luaL_openlibs(L);
+        try setupLuaPackagePaths(L);
+        installGlobalResponseHelpers(L);
+        try lua_task.invoke(handler, L, ctx);
     }
 
     pub fn callPlugin(comptime handler: anytype, ctx: anytype) !bool {

@@ -23,5 +23,11 @@ pub const LuaRuntimeUnavailable = struct {
         return false;
     }
 
+    pub fn callTask(comptime handler: anytype, ctx: anytype) !void {
+        _ = handler;
+        _ = ctx;
+        return error.LuaRuntimeUnavailable;
+    }
+
     pub fn reloadAll(_: anytype) !void {}
 };

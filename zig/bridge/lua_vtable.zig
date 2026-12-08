@@ -148,6 +148,15 @@ fn wsVTableEntries(comptime Ctx: type) type {
             if (comptime !has_ws) return null;
             const typed: *Ctx = @ptrCast(@alignCast(ptr));
             if (typed.ws == null) return null;
+            // An outgoing connection that failed (docs/websockets.md): "error".
+            if (comptime @hasField(Ctx, "ws_error")) if (typed.ws_error) |message| return .{
+                .event = "error",
+                .data = message,
+                .binary = false,
+                .close_code = null,
+                .close_reason = "",
+                .id = typed.wsId(),
+            };
             const e = typed.ws_event;
             return .{
                 .event = @tagName(e.kind),
@@ -386,6 +395,26 @@ pub fn globalVtable(comptime Ctx: type) *const VTable {
     const static = comptime makeVTable(Ctx);
     return &static;
 }
+
+/// One `name = value` of a table argument (headers, initial state).
+pub const Pair = struct { key: []const u8, value: []const u8 };
+
+/// Process-wide services Lua reaches from any context (docs/lifecycle.md):
+/// timers that run named tasks, outgoing WebSockets, and addressing any
+/// WebSocket by id. Installed by the server when it starts.
+pub const Services = struct {
+    /// Schedules the task `name` (declared with app:task) after `delay_ms`,
+    /// then every `interval_ms` (0: once). Returns the timer id.
+    after: *const fn (delay_ms: u32, interval_ms: u32, name: []const u8, data: []const u8) anyerror!u64,
+    cancel: *const fn (id: u64) bool,
+    /// Opens a WebSocket for the client declared as `name`; returns its id.
+    ws_connect: *const fn (name: []const u8, url: []const u8, headers: []const Pair, state: []const Pair) anyerror!u64,
+    /// False when no WebSocket with that id is open.
+    ws_send: *const fn (id: u64, binary: bool, data: []const u8) anyerror!bool,
+    ws_close: *const fn (id: u64, code: u16, reason: []const u8) anyerror!bool,
+};
+
+pub var services: ?*const Services = null;
 
 /// Thread-local context state used by Lua C function bindings.
 /// Set before each pcall and cleared after.

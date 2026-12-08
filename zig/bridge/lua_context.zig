@@ -37,6 +37,12 @@ const l_ws_unsubscribe = lua_bindings.l_ws_unsubscribe;
 const l_ws_get = lua_bindings.l_ws_get;
 const l_ws_set = lua_bindings.l_ws_set;
 const l_publish = lua_bindings.l_publish;
+const l_after = lua_bindings.l_after;
+const l_every = lua_bindings.l_every;
+const l_cancel = lua_bindings.l_cancel;
+const l_ws_connect = lua_bindings.l_ws_connect;
+const l_ws_send_to = lua_bindings.l_ws_send_to;
+const l_ws_close_to = lua_bindings.l_ws_close_to;
 const l_stream = lua_bindings.l_stream;
 const l_send_file = lua_bindings.l_send_file;
 const l_form = lua_bindings.l_form;
@@ -165,6 +171,13 @@ fn pushCoreContextMethods(L: *c.lua_State) void {
     pushMethod(L, "shared_counter", l_shared_counter);
     pushMethod(L, "worker_counter", l_worker_counter);
     pushMethod(L, "publish", l_publish);
+    // Timers, tasks and outgoing WebSockets (docs/lifecycle.md).
+    pushMethod(L, "after", l_after);
+    pushMethod(L, "every", l_every);
+    pushMethod(L, "cancel", l_cancel);
+    pushMethod(L, "ws_connect", l_ws_connect);
+    pushMethod(L, "ws_send", l_ws_send_to);
+    pushMethod(L, "ws_close", l_ws_close_to);
     pushMethod(L, "stream", l_stream);
     pushMethod(L, "send_file", l_send_file);
     pushMethod(L, "form", l_form);
@@ -186,6 +199,10 @@ fn pushWebSocketTable(L: *c.lua_State, ctx: anytype, vtable: *const VTable) void
         c.lua_setfield(L, -2, "code");
         _ = c.lua_pushlstring(L, @ptrCast(info.close_reason.ptr), info.close_reason.len);
         c.lua_setfield(L, -2, "reason");
+    }
+    if (std.mem.eql(u8, info.event, "error")) {
+        _ = c.lua_pushlstring(L, @ptrCast(info.data.ptr), info.data.len);
+        c.lua_setfield(L, -2, "error");
     }
     c.lua_pushinteger(L, @intCast(info.id));
     c.lua_setfield(L, -2, "id");
@@ -288,6 +305,22 @@ fn pushQueryTable(L: *c.lua_State, ctx: anytype, vtable: *const VTable) void {
     c.lua_setfield(L, -2, "query");
 }
 
+/// `ctx.task` outside requests (docs/lifecycle.md): what is running.
+fn pushTaskTable(L: *c.lua_State, ctx: anytype) void {
+    if (comptime !@hasField(@TypeOf(ctx.*), "task")) return;
+    const task = ctx.task;
+    c.lua_createtable(L, 0, 4);
+    _ = c.lua_pushlstring(L, @ptrCast(task.kind.ptr), task.kind.len);
+    c.lua_setfield(L, -2, "kind");
+    _ = c.lua_pushlstring(L, @ptrCast(task.name.ptr), task.name.len);
+    c.lua_setfield(L, -2, "name");
+    c.lua_pushinteger(L, @intCast(task.id));
+    c.lua_setfield(L, -2, "id");
+    _ = c.lua_pushlstring(L, @ptrCast(task.data.ptr), task.data.len);
+    c.lua_setfield(L, -2, "data");
+    c.lua_setfield(L, -2, "task");
+}
+
 pub fn pushFullRequestTable(comptime handler: anytype, L: *c.lua_State, ctx: anytype, vtable: *const VTable) c_int {
     _ = handler;
     // Sized for the methods and tables below, so it never rehashes.
@@ -297,6 +330,7 @@ pub fn pushFullRequestTable(comptime handler: anytype, L: *c.lua_State, ctx: any
     pushParamsTable(L, ctx, vtable);
     pushQueryTable(L, ctx, vtable);
     pushWebSocketTable(L, ctx, vtable);
+    pushTaskTable(L, ctx);
 
     c.lua_newtable(L);
     c.lua_setfield(L, -2, "state");
@@ -330,6 +364,7 @@ fn pushLazyContextTable(comptime handler: anytype, L: *c.lua_State, ctx: anytype
     pushParamsTable(L, ctx, vtable);
     pushQueryTable(L, ctx, vtable);
     pushWebSocketTable(L, ctx, vtable);
+    pushTaskTable(L, ctx);
     c.lua_newtable(L);
     c.lua_setfield(L, -2, "state");
     return 1;

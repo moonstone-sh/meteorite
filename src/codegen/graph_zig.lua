@@ -75,6 +75,9 @@ function graph_zig.emit(graph, output)
     "pub const HttpProjection = struct { method: Method, path: []const u8 };",
     "pub const MultipartSpec = struct { enabled: bool = false, max_parts: u32 = 0, max_field_bytes: usize = 0, max_file_bytes: u64 = 0, max_body_bytes: u64 = 0, temp_dir: []const u8 = \"\" };",
     "pub const WebSocketSpec = struct { enabled: bool = false, max_message_bytes: usize = 1048576, max_frame_bytes: usize = 1048576, ping_interval_ms: u32 = 25000, idle_timeout_ms: u32 = 60000, send_timeout_ms: u32 = 10000, max_connections: u32 = 1024 };",
+    "pub const TaskKind = enum { start, stop, timer, task, ws_client };",
+    "pub const TaskHandler = union(enum) { inline_lua: InlineLuaHandler, lua_file: LuaFileHandler };",
+    "pub const TaskDescriptor = struct { id: []const u8, kind: TaskKind, name: []const u8 = \"\", handler: TaskHandler, delay_ms: u32 = 0, interval_ms: u32 = 0, data: []const u8 = \"\", websocket: WebSocketSpec = .{}, connect_timeout_ms: u32 = 10000 };",
     "pub const Route = struct { id: []const u8, canonical_id: []const u8 = \"\", method: Method, raw_path: []const u8, http: HttpProjection, message: MessageProjection, path: []const Segment, params: []const ParamSpec, query: []const ParamSpec, validation: ValidationSpec = .{}, memory: RouteMemory, max_body_bytes: usize, request_arena_bytes: usize, handler: Handler, pipeline: []const PipelineStage = &.{}, runtime: RouteRuntime = .{}, execution: RouteExecution = .{}, capabilities: []const CapabilityRef = &.{}, scope: RouteScope = .{}, websocket: WebSocketSpec = .{}, multipart: MultipartSpec = .{} };",
     "",
   }
@@ -101,6 +104,32 @@ function graph_zig.emit(graph, output)
   else
     lines[#lines + 1] = "pub const plugins = [_]PluginDescriptor{};"
   end
+  lines[#lines + 1] = ""
+  -- Start-up/shutdown hooks, timers, tasks and WebSocket clients (docs/lifecycle.md).
+  lines[#lines + 1] = "pub const tasks = [_]TaskDescriptor{"
+  for _, task in ipairs(graph.tasks or {}) do
+    local fields = {
+      ".id = " .. helpers.zig_string(task.id),
+      ".kind = ." .. task.kind,
+      ".name = " .. helpers.zig_string(task.name or ""),
+      ".handler = " .. graph_routes.plugin_handler_zig(task),
+      ".delay_ms = " .. tostring(math.floor(task.delay_ms or 0)),
+      ".interval_ms = " .. tostring(math.floor(task.interval_ms or 0)),
+      ".data = " .. helpers.zig_string(task.data or ""),
+    }
+    if task.websocket then
+      local w = task.websocket
+      fields[#fields + 1] = ".websocket = .{ .enabled = true, .max_message_bytes = " .. tostring(w.max_message_bytes)
+        .. ", .max_frame_bytes = " .. tostring(w.max_frame_bytes)
+        .. ", .ping_interval_ms = " .. tostring(w.ping_interval_ms)
+        .. ", .idle_timeout_ms = " .. tostring(w.idle_timeout_ms)
+        .. ", .send_timeout_ms = " .. tostring(w.send_timeout_ms)
+        .. ", .max_connections = " .. tostring(w.max_connections) .. " }"
+      fields[#fields + 1] = ".connect_timeout_ms = " .. tostring(math.floor(task.connect_timeout_ms or 10000))
+    end
+    lines[#lines + 1] = "    .{ " .. table.concat(fields, ", ") .. " },"
+  end
+  lines[#lines + 1] = "};"
   lines[#lines + 1] = ""
   lines[#lines + 1] = "pub fn pluginById(comptime id: []const u8) ?PluginDescriptor {"
   lines[#lines + 1] = "    inline for (plugins) |p| { if (std.mem.eql(u8, p.id, id)) return p; }"

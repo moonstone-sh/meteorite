@@ -51,6 +51,8 @@ const requires_lua = blk: {
             else => {},
         }
     }
+    // Start-up/shutdown hooks, timers, tasks and WebSocket clients are Lua.
+    if (@hasDecl(graph, "tasks") and graph.tasks.len > 0) req = true;
     break :blk req;
 };
 

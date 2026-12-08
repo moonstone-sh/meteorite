@@ -774,6 +774,7 @@ function route.normalize_app(app, opts)
     nodes = nodes,
     patterns = patterns,
     plugins = plugins,
+    tasks = require("core.lifecycle").normalize(app, mode),
     capabilities = app.capabilities or {},
     middleware = app.middleware,
     plugin_diagnostics = plugin_diagnostics,

@@ -9,6 +9,7 @@ const lua_context = @import("lua_context.zig");
 const lua_response = @import("lua_response.zig");
 const lua_bench_stats = @import("bridge/lua_bench_stats");
 const lua_bindings = @import("lua_bindings.zig");
+const lua_task = @import("lua_task.zig");
 
 const LUA_OK = lua_abi.LUA_OK;
 const pcall = lua_abi.pcall;
@@ -65,6 +66,13 @@ pub const CachedHybridRuntime = struct {
     pub const capability_store_strategy = "process_shared_zig_debug_store";
     pub const require_cache_strategy = "per_thread_package_loaded";
 
+    /// Timers, tasks and outgoing WebSockets for Lua (docs/lifecycle.md).
+    pub const Services = lua_vtable.Services;
+    pub const Pair = lua_vtable.Pair;
+    pub fn installServices(services: *const Services) void {
+        lua_vtable.services = services;
+    }
+
     pub fn snapshotStats() LuaStats {
         return snapshotLuaStats();
     }
@@ -104,6 +112,7 @@ pub const CachedHybridRuntime = struct {
     }
 
     fn reloadRefs() !void {
+        lua_task.clearCache(L.?);
         comptime var idx: usize = 0;
         inline for (graph_cached.routes) |route| {
             if (comptime isLuaRoute(route)) {
@@ -180,6 +189,13 @@ pub const CachedHybridRuntime = struct {
             try lua_vtable.current_vtable.?.text(lua_vtable.current_ctx.?, 204, "");
             c.lua_pop(L2, 1);
         }
+    }
+
+    /// Lifecycle tasks (docs/lifecycle.md), on this thread's state.
+    pub fn callTask(comptime handler: anytype, ctx: anytype) !void {
+        try init();
+        try refreshIfStale();
+        try lua_task.invoke(handler, L.?, ctx);
     }
 
     pub fn callPlugin(comptime handler: anytype, ctx: anytype) !bool {

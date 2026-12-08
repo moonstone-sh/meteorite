@@ -206,6 +206,14 @@ function assets_mod.add_hybrid_lua_assets(ctx, assets, root, graph, target, prov
       add_project_lua_file(ctx, assets, root, plugin_path, "meteorite_lua_plugin", { plugin = plugin.id }, seen, target, provided)
     end
   end
+  for _, task in ipairs(graph.tasks or {}) do
+    if task.handler and task.handler.kind == "inline_lua" then
+      local chunk_path = task.handler.lifted and task.handler.lifted.chunk_path
+      add_project_lua_file(ctx, assets, root, chunk_path, "meteorite_lua_chunk", { task = task.id }, seen, target, provided)
+    elseif task.handler and task.handler.kind == "lua" then
+      add_project_lua_file(ctx, assets, root, lua_file_path(task.handler), "meteorite_lua_handler", { task = task.id }, seen, target, provided)
+    end
+  end
 end
 
 local function valid_module_path(rel)
