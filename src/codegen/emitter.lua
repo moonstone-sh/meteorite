@@ -338,6 +338,15 @@ function emitter.emit(app, opts)
       "hint: unix_socket and tcp = false need the fast_http backend; ipc_unixsocket and ipc_unixsocket_http take their socket from --unix-socket-path. See docs/unix-socket.md.",
     }, "\n"), 0)
   end
+  if (listen.read_timeout_ms ~= nil or listen.idle_timeout_ms ~= nil) and backend == "std_http" then
+    error(table.concat({
+      "backend-incompatible listen options",
+      "",
+      "backend: std_http",
+      "",
+      "hint: read_timeout_ms and idle_timeout_ms apply to fast_http, ipc_unixsocket_http and ipc_unixsocket; std_http has one read timeout, -Dstd-http-timeout-ms. See docs/deployment.md.",
+    }, "\n"), 0)
+  end
   if backend == "ipc_unixsocket" then
     for _, route in ipairs(graph.routes) do
       if route.multipart then

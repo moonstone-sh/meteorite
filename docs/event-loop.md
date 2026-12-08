@@ -36,7 +36,12 @@ zig build install-server -Dbackend=fast_http \
 Workers never block on a connection that has sent nothing. Once a request
 or a WebSocket frame has started to arrive, the worker reads until it is
 complete, so a client that sends very slowly holds its worker meanwhile (as
-with `pool`).
+with `pool`), up to the read timeout: a request head must arrive within
+`-Dfast-http-read-timeout-ms` (default 10 s) of its first byte. Parked
+connections are closed by their loop after `-Dfast-http-idle-timeout-ms`
+(default 60 s); WebSocket sessions keep their own idle timeout. Both can be
+set by the app (`read_timeout_ms`, `idle_timeout_ms`); see
+docs/deployment.md.
 
 ## Choosing a strategy
 

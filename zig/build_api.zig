@@ -31,6 +31,13 @@ pub const Options = struct {
     fast_http_queue: u16 = 1024,
     /// std_http: how long a read waits for the client (0: forever).
     std_http_timeout_ms: u32 = 10000,
+    /// fast_http, ipc_unixsocket_http, ipc_unixsocket: a started request head
+    /// or frame must arrive within this; each body read waits at most this
+    /// long (0: no limit). zig/backends/read_timeout.zig.
+    fast_http_read_timeout_ms: u32 = 10000,
+    /// The same backends: a connection with no request under way is closed
+    /// after this (0: never).
+    fast_http_idle_timeout_ms: u32 = 60000,
     benchmark_instrumentation: bool = false,
     unix_socket_path: []const u8 = "/tmp/meteorite.sock",
     unix_socket_mode: []const u8 = "0660",
@@ -237,6 +244,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
         \\pub const fast_http_workers = {};
         \\pub const fast_http_queue = {};
         \\pub const std_http_timeout_ms = {};
+        \\pub const fast_http_read_timeout_ms = {};
+        \\pub const fast_http_idle_timeout_ms = {};
         \\pub const unix_socket_path = "{s}";
         \\pub const unix_socket_mode = "{s}";
         \\pub const unix_socket_unlink_stale = {};
@@ -271,6 +280,8 @@ pub fn addService(b: *std.Build, options: Options) Service {
         fast_http_workers,
         fast_http_queue,
         options.std_http_timeout_ms,
+        options.fast_http_read_timeout_ms,
+        options.fast_http_idle_timeout_ms,
         unix_socket_path,
         unix_socket_mode,
         unix_socket_unlink_stale,

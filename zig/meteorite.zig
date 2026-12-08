@@ -26,6 +26,11 @@ pub const ListenConfig = struct {
     /// Empty: "0600". (Every default here must be empty: std.zon.parse.free
     /// frees whatever the field holds, and a literal cannot be freed.)
     unix_mode: []const u8 = "",
+    /// Concurrent backends (fast_http, ipc_unixsocket_http, ipc_unixsocket):
+    /// the app's `read_timeout_ms` / `idle_timeout_ms`; null keeps the build
+    /// option (-Dfast-http-read-timeout-ms / -Dfast-http-idle-timeout-ms).
+    read_timeout_ms: ?u32 = null,
+    idle_timeout_ms: ?u32 = null,
 };
 
 pub const BackendContract = struct {
@@ -92,6 +97,10 @@ pub fn compile(comptime spec: anytype) type {
             if (build_info.require_peer_credentials and !build_info.capability_peer_credentials) return error.PeerCredentialsUnsupported;
 
             cached_time.start(io);
+            if (comptime @hasDecl(backend, "timeouts")) {
+                if (config.read_timeout_ms) |ms| backend.timeouts.read_ms = ms;
+                if (config.idle_timeout_ms) |ms| backend.timeouts.idle_ms = ms;
+            }
 
             var server = if (@hasField(backend.ListenConfig, "path"))
                 backend.listen(.{ .path = build_info.unix_socket_path, .mode = build_info.unix_socket_mode, .unlink_stale = build_info.unix_socket_unlink_stale, .io = io }) catch |err| {
@@ -353,6 +362,11 @@ pub fn compile(comptime spec: anytype) type {
                 parked: backend.Parked,
                 loop: u8,
                 ws: ?Handoff = null,
+                /// In its loop's idle list (parked HTTP or IPC connection).
+                idle_prev: ?*Conn = null,
+                idle_next: ?*Conn = null,
+                idle_listed: bool = false,
+                parked_at_ms: i64 = 0,
 
                 fn socket(self: *const Conn) i32 {
                     return self.parked.stream.socket.handle;
@@ -364,8 +378,65 @@ pub fn compile(comptime spec: anytype) type {
                 flush: struct { ptr: *anyopaque, run: *const fn (ptr: *anyopaque) void },
             };
 
+            /// Parked connections of one loop, oldest first, so the loop
+            /// closes those idle longer than the idle timeout. WebSocket
+            /// sessions are not listed (they keep their own idle timeout).
+            const IdleList = struct {
+                mutex: Io.Mutex = .init,
+                head: ?*Conn = null,
+                tail: ?*Conn = null,
+
+                fn add(self: *IdleList, io: Io, conn: *Conn) void {
+                    self.mutex.lockUncancelable(io);
+                    defer self.mutex.unlock(io);
+                    conn.parked_at_ms = nowMs(io);
+                    conn.idle_prev = self.tail;
+                    conn.idle_next = null;
+                    if (self.tail) |tail| tail.idle_next = conn else self.head = conn;
+                    self.tail = conn;
+                    conn.idle_listed = true;
+                }
+
+                fn remove(self: *IdleList, io: Io, conn: *Conn) void {
+                    self.mutex.lockUncancelable(io);
+                    defer self.mutex.unlock(io);
+                    self.unlink(conn);
+                }
+
+                fn unlink(self: *IdleList, conn: *Conn) void {
+                    if (!conn.idle_listed) return;
+                    if (conn.idle_prev) |prev| prev.idle_next = conn.idle_next else self.head = conn.idle_next;
+                    if (conn.idle_next) |next| next.idle_prev = conn.idle_prev else self.tail = conn.idle_prev;
+                    conn.idle_prev = null;
+                    conn.idle_next = null;
+                    conn.idle_listed = false;
+                }
+
+                /// Unlinks and returns the oldest connection parked since
+                /// before `cutoff_ms`, if any.
+                fn takeExpired(self: *IdleList, io: Io, cutoff_ms: i64) ?*Conn {
+                    self.mutex.lockUncancelable(io);
+                    defer self.mutex.unlock(io);
+                    const conn = self.head orelse return null;
+                    if (conn.parked_at_ms > cutoff_ms) return null;
+                    self.unlink(conn);
+                    return conn;
+                }
+            };
+
+            fn nowMs(io: Io) i64 {
+                return Io.Timestamp.now(io, .awake).toMilliseconds();
+            }
+
+            /// The idle timeout parked connections get (0: none).
+            fn idleTimeoutMs() u32 {
+                if (comptime !@hasDecl(backend, "timeouts")) return 0;
+                return backend.timeouts.idle_ms;
+            }
+
             var started = std.atomic.Value(bool).init(false);
             var pollers: [max_loops]event_poller.Poller = undefined;
+            var idle_lists: [max_loops]IdleList = @splat(.{});
             var loop_count: usize = 1;
             var next_loop = std.atomic.Value(usize).init(0);
 
@@ -411,7 +482,10 @@ pub fn compile(comptime spec: anytype) type {
             }
 
             fn park(io: Io, conn: *Conn, first: bool) void {
+                // Listed before it is armed: the loop unlists it when it fires.
+                if (conn.ws == null and idleTimeoutMs() > 0) idle_lists[conn.loop].add(io, conn);
                 pollers[conn.loop].arm(conn.socket(), conn, first) catch {
+                    idle_lists[conn.loop].remove(io, conn);
                     backend.connectionError();
                     drop(io, conn);
                 };
@@ -459,9 +533,25 @@ pub fn compile(comptime spec: anytype) type {
 
             fn loopThread(io: Io, index: usize) void {
                 var ready: [event_poller.Poller.max_batch]*anyopaque = undefined;
+                const idle_ms = idleTimeoutMs();
+                // Idle connections are closed between idle_ms and idle_ms + tick.
+                const tick_ms: i32 = if (idle_ms == 0) -1 else @intCast(std.math.clamp(idle_ms / 4, 10, 1000));
+                var last_sweep_ms = nowMs(io);
                 while (true) {
-                    const n = pollers[index].wait(&ready, -1);
-                    for (ready[0..n]) |ptr| push(io, .{ .conn = @ptrCast(@alignCast(ptr)) });
+                    const n = pollers[index].wait(&ready, tick_ms);
+                    for (ready[0..n]) |ptr| {
+                        const conn: *Conn = @ptrCast(@alignCast(ptr));
+                        if (idle_ms > 0) idle_lists[index].remove(io, conn);
+                        push(io, .{ .conn = conn });
+                    }
+                    if (idle_ms == 0) continue;
+                    // This thread is the only one that takes ready events of
+                    // this loop, and a closed socket is removed from the
+                    // poller first, so no event can name a swept connection.
+                    const now = nowMs(io);
+                    if (now - last_sweep_ms < tick_ms) continue;
+                    last_sweep_ms = now;
+                    while (idle_lists[index].takeExpired(io, now - idle_ms)) |conn| drop(io, conn);
                 }
             }
 
@@ -666,8 +756,16 @@ pub fn compile(comptime spec: anytype) type {
                 if (comptime dev_events.enabled) request.status_code = 0;
                 const dev_started = if (comptime dev_events.enabled) Io.Timestamp.now(io, .awake) else {};
                 serveRequest(arena, io, request) catch |err| {
-                    std.debug.print("request failed for {s}: {s}\n", .{ backend.path(request), @errorName(err) });
                     request.close_after_response = true;
+                    // A client that stopped sending (read timeout) gets no
+                    // answer: the connection is closed.
+                    if (comptime @hasDecl(backend, "timedOut")) {
+                        if (backend.timedOut(request)) {
+                            backend.requestCompleted();
+                            return .close;
+                        }
+                    }
+                    std.debug.print("request failed for {s}: {s}\n", .{ backend.path(request), @errorName(err) });
                     backend.respondText(request, 500, "internal server error") catch |respond_err| {
                         std.debug.print("error response failed for {s}: {s}\n", .{ backend.path(request), @errorName(respond_err) });
                     };

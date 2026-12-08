@@ -6,6 +6,7 @@ const http_date = @import("../server/http_date.zig");
 const peer_addr = @import("peer_addr.zig");
 const unix_listen = @import("unix_listen.zig");
 const event_poller = @import("../server/event_poller.zig");
+const read_timeout = @import("read_timeout.zig");
 
 /// `ipc_unixsocket_http` is fast_http listening only on the Unix socket given
 /// by -Dunix-socket-path / -Dunix-socket-mode (docs/ipc-unix-socket.md).
@@ -25,6 +26,16 @@ comptime {
 }
 pub const configured_workers: u16 = build_options.fast_http_workers;
 pub const queue_limit: usize = build_options.fast_http_queue;
+
+/// Read and idle timeouts (zig/backends/read_timeout.zig): the build options
+/// -Dfast-http-read-timeout-ms / -Dfast-http-idle-timeout-ms, replaced at
+/// start-up by the app's `read_timeout_ms` / `idle_timeout_ms`.
+pub var timeouts: read_timeout.Timeouts = .{
+    .read_ms = build_options.fast_http_read_timeout_ms,
+    .idle_ms = build_options.fast_http_idle_timeout_ms,
+};
+const timed = read_timeout.Timed(Request, &timeouts);
+pub const timedOut = timed.timedOut;
 
 pub const Method = proto.Method;
 pub const Header = proto.Header;
@@ -130,6 +141,7 @@ pub const Request = struct {
     peer: ?proto.Peer = null,
     /// Accepted from the Unix socket: the peer credential policy applies.
     from_unix: bool = false,
+    timeout: read_timeout.State = .{},
 
     pub fn close(self: *Request, io: Io) void {
         if (!self.closed) {
@@ -245,6 +257,7 @@ pub fn hasBuffered(req: *Request) bool {
 
 pub fn rebind(req: *Request, io: Io) void {
     req.reader = req.stream.reader(io, &req.recv_buffer);
+    timed.install(req);
     req.writer = req.stream.writer(io, &req.send_buffer);
 }
 
@@ -256,6 +269,8 @@ pub fn receiveHead(req: *Request) !void {
     req.has_chunked_encoding = false;
     req.keep_alive = true;
 
+    timed.beginHead(req);
+    defer timed.endHead(req);
     // The whole head is buffered before it is parsed, and consumed after:
     // the request line and headers are slices of the receive buffer, and a
     // read made once everything buffered was consumed refills that buffer

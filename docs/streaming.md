@@ -150,6 +150,10 @@ pub fn events(ctx: anytype) !void {
 | `std_http` | yes | no: it serves one connection at a time (`error.SseNeedsConcurrentBackend`) |
 | `ipc_unixsocket` | no (`StreamingUnsupported`) | no |
 
+The read and idle timeouts of the concurrent backends (docs/deployment.md)
+bound reading a request, not writing a response: a stream or an SSE response
+that runs (or stays quiet) longer than them is not cut.
+
 ## Testing
 
 `moon run test-streaming` (`fixtures/tests/streaming.sh`) builds

@@ -165,6 +165,11 @@ big). Requests that are not valid upgrades get `400`, or `426` with
 - `std_http` serves one connection at a time and `ipc_unixsocket` speaks
   `meteorite.ipc.v0`, so WebSocket routes are a build error there.
 
+The server's read and idle timeouts (`-Dfast-http-read-timeout-ms`,
+`-Dfast-http-idle-timeout-ms`, docs/deployment.md) apply to the upgrade
+request only; once upgraded, a session is governed by `idle_timeout_ms` and
+`ping_interval_ms` above.
+
 ## Testing
 
 `moon run test-websocket` (`fixtures/tests/websocket.sh`) builds

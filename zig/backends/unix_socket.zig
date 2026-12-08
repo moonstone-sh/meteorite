@@ -5,6 +5,7 @@ const ipc = @import("ipc_protocol.zig");
 const build_options = @import("build_options");
 const event_poller = @import("../server/event_poller.zig");
 const unix_listen = @import("unix_listen.zig");
+const read_timeout = @import("read_timeout.zig");
 
 pub const name = "ipc_unixsocket";
 /// Connections are served by the event loop (docs/event-loop.md): a client
@@ -18,6 +19,16 @@ pub const connection_strategy = if (event_loop_connections) "ipc_unixsocket_even
 pub const bounded = true;
 pub const configured_workers: u16 = build_options.fast_http_workers;
 pub const queue_limit: usize = build_options.fast_http_queue;
+
+/// Read and idle timeouts (zig/backends/read_timeout.zig), as for fast_http:
+/// a frame must arrive whole within `read_ms` of its first byte, and a
+/// connection with no frame under way is closed after `idle_ms`.
+pub var timeouts: read_timeout.Timeouts = .{
+    .read_ms = build_options.fast_http_read_timeout_ms,
+    .idle_ms = build_options.fast_http_idle_timeout_ms,
+};
+const timed = read_timeout.Timed(Request, &timeouts);
+pub const timedOut = timed.timedOut;
 pub const supports_peer_credentials = unix_listen.supports_peer_credentials;
 
 pub const Method = proto.Method;
@@ -105,6 +116,7 @@ pub const Request = struct {
     /// No remote_addr counterpart: a Unix socket peer has no IP to report. Peer
     /// identity here stays the existing `peer` credentials field.
     status_code: u16 = 0,
+    timeout: read_timeout.State = .{},
 
     pub fn close(self: *Request, io: Io) void {
         if (self.frame_buffer.len > 0) {
@@ -137,8 +149,7 @@ pub fn accept(server: *Server, req: *Request) !void {
     if (unix_listen.peerCredentials(req.stream)) |credentials| {
         req.peer = .{ .uid = credentials.uid, .gid = credentials.gid, .pid = credentials.pid };
     }
-    req.reader = req.stream.reader(server.io, &req.recv_buffer);
-    req.writer = req.stream.writer(server.io, &req.send_buffer);
+    rebind(req, server.io);
 }
 
 pub fn peer(req: *Request) ?proto.Peer {
@@ -186,6 +197,7 @@ pub fn hasBuffered(req: *Request) bool {
 
 pub fn rebind(req: *Request, io: Io) void {
     req.reader = req.stream.reader(io, &req.recv_buffer);
+    timed.install(req);
     req.writer = req.stream.writer(io, &req.send_buffer);
 }
 
@@ -200,6 +212,8 @@ pub fn receiveHead(req: *Request) !void {
     req.request_id = 0;
     req.target_value = "";
 
+    timed.beginHead(req);
+    defer timed.endHead(req);
     var len_prefix: [4]u8 = undefined;
     req.reader.interface.readSliceAll(&len_prefix) catch |err| switch (err) {
         error.ReadFailed, error.EndOfStream => {
@@ -217,6 +231,8 @@ pub fn receiveHead(req: *Request) !void {
     req.frame_buffer = try std.heap.smp_allocator.alloc(u8, total_len);
     @memcpy(req.frame_buffer[0..4], &len_prefix);
     req.reader.interface.readSliceAll(req.frame_buffer[4..]) catch {
+        // Out of time: close without an answer.
+        if (timed.timedOut(req)) return error.HttpConnectionClosing;
         proto.inc(&counters.malformed_frames);
         proto.inc(&counters.early_closes);
         return error.BadRequest;

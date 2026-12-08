@@ -646,6 +646,18 @@ function route.normalize_app(app, opts)
     end
     listen.tcp = tcp
   end
+  -- Concurrent backends only (checked by the emitter): how long a started
+  -- request may take to arrive and how long an idle connection stays open
+  -- (zig/backends/read_timeout.zig). Absent: the build options.
+  for _, key in ipairs({ "read_timeout_ms", "idle_timeout_ms" }) do
+    local value = app.options and app.options[key]
+    if value ~= nil then
+      if type(value) ~= "number" or value ~= math.floor(value) or value < 0 or value > 2147483647 then
+        error("meteorite: " .. key .. " must be a whole number of milliseconds (0 disables it), got " .. tostring(value), 0)
+      end
+      listen[key] = math.floor(value)
+    end
+  end
   local trailing_slash = (app.options and app.options.trailing_slash) or "default"
   local plugins = {}
   local plugin_seen = {}
