@@ -471,6 +471,16 @@ pub fn l_metadata(L: ?*c.lua_State) callconv(.c) c_int {
 pub fn l_peer(L: ?*c.lua_State) callconv(.c) c_int {
     if (lua_vtable.current_vtable.?.peer(lua_vtable.current_ctx.?)) |identity| {
         c.lua_createtable(L, 0, 3);
+        // Windows named pipe: the client's user SID and whether it is the
+        // server's own user (docs/unix-socket.md). Absent on Unix.
+        if (identity.sid()) |sid| {
+            _ = c.lua_pushlstring(L, @ptrCast(sid.ptr), sid.len);
+            c.lua_setfield(L, -2, "sid");
+        }
+        if (identity.same_user) |same_user| {
+            c.lua_pushboolean(L, @intFromBool(same_user));
+            c.lua_setfield(L, -2, "same_user");
+        }
         if (identity.uid) |uid| {
             c.lua_pushinteger(L, @intCast(uid));
             c.lua_setfield(L, -2, "uid");

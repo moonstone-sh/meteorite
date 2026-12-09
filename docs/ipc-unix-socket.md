@@ -19,6 +19,8 @@ Both serve clients concurrently (since 0.9.0): a client that connects and sends 
 
 Before 0.9.0 both served one connection at a time with no idle timeout.
 
+On Windows (since 0.10.0) `ipc_unixsocket_http` listens on a named pipe: `-Dunix-socket-path=\\.\pipe\<name>`; the pipe admits only the server's user, and `0660` stays owner-only there (docs/unix-socket.md, "Windows: a named pipe"). `ipc_unixsocket` remains Unix-only.
+
 Both bind like `fast_http`'s Unix listener (`zig/backends/unix_listen.zig`): a socket left by a run that is gone is replaced, a live socket (another instance still listening) is refused with `AddressInUse`, any other file at the path is kept and refused with `StalePathIsNotSocket`, the socket is created with at most the requested mode's permissions, and it is deleted on shutdown. Until 0.9.0 both replaced a live socket.
 
 

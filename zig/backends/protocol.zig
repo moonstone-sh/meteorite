@@ -32,10 +32,27 @@ pub const ResultCode = enum(u16) {
     internal_error = 9,
 };
 
+/// Room for a SID string ("S-1-5-21-...") on Windows; none elsewhere, so a
+/// Peer stays three optionals on Unix.
+pub const peer_sid_capacity: usize = if (@import("builtin").os.tag == .windows) 192 else 0;
+
 pub const Peer = struct {
     uid: ?u32 = null,
     gid: ?u32 = null,
     pid: ?u32 = null,
+    /// Windows named pipe (docs/unix-socket.md, "Windows"): whether the client
+    /// runs as the same user as the server. Null on Unix.
+    same_user: ?bool = null,
+    /// Windows: the client's user SID as a string, inline so a Peer stays
+    /// copyable. Read it with `sid()`.
+    sid_storage: [peer_sid_capacity]u8 = undefined,
+    sid_len: u8 = 0,
+
+    /// The client's user SID string (Windows), or null.
+    pub fn sid(self: *const Peer) ?[]const u8 {
+        if (self.sid_len == 0) return null;
+        return self.sid_storage[0..self.sid_len];
+    }
 };
 
 /// The peer credential policy of a Unix-socket connection

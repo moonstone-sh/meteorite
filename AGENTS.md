@@ -137,6 +137,7 @@ meteorite/
 │       ├── fast_http.zig      ← Concurrent backend (threaded/pool/event loop); also ipc_unixsocket_http
 │       ├── unix_socket.zig    ← ipc_unixsocket: native meteorite.ipc.v0 frames on the event loop
 │       ├── unix_listen.zig    ← Safe Unix-socket listening and peer credentials
+│       ├── windows_pipe.zig   ← Windows: the local listener as a named pipe (client SID), relayed to a socket
 │       └── read_timeout.zig   ← Read and idle timeouts of the concurrent backends
 │
 ├── scripts/

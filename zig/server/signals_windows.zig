@@ -21,36 +21,49 @@ pub fn requestShutdown() void {
 // passing it through Winsock or canceling Zig's in-flight accept operation.
 // The finite NT poll timeout bounds idle-console shutdown latency to 100 ms.
 const PollHandle = extern struct { handle: windows.HANDLE, events: u32, status: windows.NTSTATUS };
-const Poll = extern struct { timeout: i64, count: u32, exclusive: u32, handles: [1]PollHandle };
-/// Windows listens on TCP only (no Unix sockets), so one listener.
-pub fn waitForAnyAcceptable(sockets: []const std.Io.net.Socket.Handle) ?usize {
-    return if (waitForAcceptable(sockets[0])) 0 else null;
-}
+/// Up to two listeners: TCP and the named pipe's relay socket
+/// (zig/backends/windows_pipe.zig).
+const max_listeners = 2;
+const Poll = extern struct { timeout: i64, count: u32, exclusive: u32, handles: [max_listeners]PollHandle };
+const accept_event: u32 = 0x80;
 
-pub fn waitForAcceptable(socket: std.Io.net.Socket.Handle) bool {
+/// Index in `sockets` of a listener with a connection to accept, or null on
+/// shutdown (or when the poll fails).
+pub fn waitForAnyAcceptable(sockets: []const std.Io.net.Socket.Handle) ?usize {
+    std.debug.assert(sockets.len >= 1 and sockets.len <= max_listeners);
     var event: windows.HANDLE = undefined;
     if (windows.ntdll.NtCreateEvent(&event, @bitCast(@as(u32, 0x1f0003)), null, .Synchronization, .FALSE) != .SUCCESS) {
         std.debug.print("meteorite: cannot create Windows accept poll event\n", .{});
-        return false;
+        return null;
     }
     defer windows.CloseHandle(event);
     while (!isShutdownRequested()) {
-        var poll: Poll = .{ .timeout = -1_000_000, .count = 1, .exclusive = 0, .handles = .{.{ .handle = socket, .events = 0x80, .status = .SUCCESS }} };
+        var poll: Poll = .{ .timeout = -1_000_000, .count = @intCast(sockets.len), .exclusive = 0, .handles = undefined };
+        for (sockets, 0..) |socket, i| poll.handles[i] = .{ .handle = socket, .events = accept_event, .status = .SUCCESS };
         var status: windows.IO_STATUS_BLOCK = undefined;
-        const result = windows.ntdll.NtDeviceIoControlFile(socket, event, null, null, &status, windows.IOCTL.AFD.POLL, &poll, @sizeOf(Poll), &poll, @sizeOf(Poll));
+        // The poll is issued on the first socket; it covers every handle listed.
+        const result = windows.ntdll.NtDeviceIoControlFile(sockets[0], event, null, null, &status, windows.IOCTL.AFD.POLL, &poll, @sizeOf(Poll), &poll, @sizeOf(Poll));
         if (result == .PENDING) {
-            if (windows.ntdll.NtWaitForSingleObject(event, .FALSE, null) != .SUCCESS) return false;
+            if (windows.ntdll.NtWaitForSingleObject(event, .FALSE, null) != .SUCCESS) return null;
         } else if (result != .SUCCESS and result != .TIMEOUT) {
             std.debug.print("meteorite: Windows accept poll failed: {t}\n", .{result});
-            return false;
+            return null;
         }
-        if (isShutdownRequested()) return false;
+        if (isShutdownRequested()) return null;
         if (result == .TIMEOUT or status.u.Status == .TIMEOUT) continue;
         if (status.u.Status != .SUCCESS) {
             std.debug.print("meteorite: Windows accept poll completion failed: {t}\n", .{status.u.Status});
-            return false;
+            return null;
         }
-        if (poll.count != 0 and poll.handles[0].events & 0x80 != 0) return true;
+        // AFD returns only the handles that are ready, compacted.
+        for (poll.handles[0..@min(poll.count, max_listeners)]) |ready| {
+            if (ready.events & accept_event == 0) continue;
+            for (sockets, 0..) |socket, i| if (socket == ready.handle) return i;
+        }
     }
-    return false;
+    return null;
+}
+
+pub fn waitForAcceptable(socket: std.Io.net.Socket.Handle) bool {
+    return waitForAnyAcceptable(&.{socket}) != null;
 }
