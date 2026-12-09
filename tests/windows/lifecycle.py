@@ -87,7 +87,11 @@ for mode in ('release-static','hybrid_dev'):
         try:
             request('http://127.0.0.1:'+str(number)+'/health',b'native windows')
             if mode=='hybrid_dev':
-                assert any(json.loads(line).get('kind')=='request' for line in (fixture/'events.log').read_text().splitlines())
+                # The server may append the event just after the response is sent.
+                deadline=time.monotonic()+5
+                while not any(json.loads(line).get('kind')=='request' for line in (fixture/'events.log').read_text().splitlines()):
+                    assert time.monotonic()<deadline, 'no request event in events.log'
+                    time.sleep(.05)
             # Idle means no request is available to wake a blocking accept.
             time.sleep(.1)
             started=time.monotonic()
