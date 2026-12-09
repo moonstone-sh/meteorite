@@ -20,6 +20,9 @@ pub const Sink = struct {
     /// Reference counting so a publish in flight keeps the connection alive.
     retain: *const fn (ptr: *anyopaque) void,
     release: *const fn (ptr: *anyopaque) void,
+    /// WebSocket sessions only: starts the close handshake. Its presence is
+    /// what lets `sendTo` and `close` address a connection by id.
+    close: ?*const fn (ptr: *anyopaque, code: u16, reason: []const u8) void = null,
 };
 
 pub const PublishResult = struct { delivered: usize = 0, failed: usize = 0 };
@@ -47,11 +50,48 @@ pub const Hub = struct {
     }
 
     pub fn register(self: *Hub, io: Io, sink: Sink) !ConnectionId {
-        const id = self.next_id.fetchAdd(1, .monotonic);
+        const id = self.reserveId();
+        try self.registerAs(io, id, sink);
+        return id;
+    }
+
+    /// An id for a connection that registers later (an outgoing WebSocket
+    /// gets its id when it is dialed, and registers once it is open).
+    pub fn reserveId(self: *Hub) ConnectionId {
+        return self.next_id.fetchAdd(1, .monotonic);
+    }
+
+    pub fn registerAs(self: *Hub, io: Io, id: ConnectionId, sink: Sink) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         try self.sinks.put(self.allocator, id, sink);
-        return id;
+    }
+
+    /// The WebSocket registered under `id`, retained (release it), or null.
+    fn retainWebSocket(self: *Hub, io: Io, id: ConnectionId) ?Sink {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const sink = self.sinks.get(id) orelse return null;
+        if (sink.close == null) return null;
+        sink.retain(sink.ptr);
+        return sink;
+    }
+
+    /// Sends one message to the WebSocket `id` (any thread). False when no
+    /// such connection is open; errors are the session's (closed, too big).
+    pub fn sendTo(self: *Hub, io: Io, id: ConnectionId, kind: MessageKind, data: []const u8) !bool {
+        const sink = self.retainWebSocket(io, id) orelse return false;
+        defer sink.release(sink.ptr);
+        try sink.send(sink.ptr, "", kind, data);
+        return true;
+    }
+
+    /// Starts closing the WebSocket `id`. False when no such connection is open.
+    pub fn close(self: *Hub, io: Io, id: ConnectionId, code: u16, reason: []const u8) bool {
+        const sink = self.retainWebSocket(io, id) orelse return false;
+        defer sink.release(sink.ptr);
+        sink.close.?(sink.ptr, code, reason);
+        return true;
     }
 
     /// Removes the connection from every topic. Call once, before freeing it.
@@ -209,4 +249,35 @@ test "unsubscribe and unregister clean up topics" {
     try testing.expectEqual(@as(usize, 0), hub.subscriberCount(io, "u"));
     try testing.expectError(error.UnknownConnection, hub.subscribe(io, ia, "v"));
     try testing.expectEqual(@as(usize, 0), hub.topics.count());
+}
+
+test "sendTo and close address WebSockets by id" {
+    const io = testing.io;
+    var hub = Hub.init(testing.allocator);
+    defer hub.deinit();
+    var a: FakeConn = .{};
+    defer a.received.deinit(testing.allocator);
+    const Closer = struct {
+        var code: u16 = 0;
+        fn close(_: *anyopaque, c: u16, _: []const u8) void {
+            code = c;
+        }
+    };
+    var ws_sink = a.sink();
+    ws_sink.close = Closer.close;
+    const id = hub.reserveId();
+    try testing.expect(!try hub.sendTo(io, id, .text, "early")); // not registered yet
+    try hub.registerAs(io, id, ws_sink);
+    try testing.expect(try hub.sendTo(io, id, .binary, "x"));
+    try testing.expectEqualStrings("Bx", a.received.items);
+    try testing.expect(hub.close(io, id, 1001, "bye"));
+    try testing.expectEqual(@as(u16, 1001), Closer.code);
+    try testing.expectEqual(@as(usize, 1), a.refs);
+    // An SSE-like sink (no close) is not addressable.
+    var b: FakeConn = .{};
+    defer b.received.deinit(testing.allocator);
+    const ib = try hub.register(io, b.sink());
+    try testing.expect(!try hub.sendTo(io, ib, .text, "x"));
+    hub.unregister(io, id);
+    try testing.expect(!hub.close(io, id, 1000, ""));
 }

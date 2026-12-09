@@ -2,7 +2,7 @@ manifest_version = 2
 
 [package]
 name = "moonstone/meteorite"
-version = "0.10.0"
+version = "0.11.0"
 kind = "bin"
 description = "Moonstone-zig service compiler prototype"
 
@@ -20,7 +20,7 @@ test-hygiene = "bash tests/repository-hygiene.sh"
 # Inline Zig unit tests of files that need no build.zig modules. unix_listen
 # links libc: on glibc Linux it targets Zig's own glibc (native-native-gnu),
 # since some host crt1.o files carry relocations Zig's linker rejects.
-test-zig-units = "for f in zig/backends/protocol.zig zig/backends/peer_addr.zig zig/server/dev_events.zig zig/server/context_request.zig zig/server/websocket.zig zig/server/ws_hub.zig zig/server/ws_session.zig zig/server/sse.zig zig/server/stream_response.zig zig/server/multipart.zig zig/server/stream_watch.zig zig/server/event_poller.zig zig/backends/read_timeout.zig zig/backends/windows_pipe.zig; do zig test \"$f\" || exit 1; done; libc_target=''; if [ \"$(uname -s)\" = Linux ] && getconf GNU_LIBC_VERSION >/dev/null 2>&1; then libc_target='-target native-native-gnu'; fi; zig test -lc $libc_target zig/backends/unix_listen.zig"
+test-zig-units = "for f in zig/backends/protocol.zig zig/backends/peer_addr.zig zig/server/dev_events.zig zig/server/context_request.zig zig/server/websocket.zig zig/server/ws_hub.zig zig/server/ws_session.zig zig/server/scheduler.zig zig/server/ws_client.zig zig/server/sse.zig zig/server/stream_response.zig zig/server/multipart.zig zig/server/stream_watch.zig zig/server/event_poller.zig zig/backends/read_timeout.zig zig/backends/windows_pipe.zig; do zig test \"$f\" || exit 1; done; libc_target=''; if [ \"$(uname -s)\" = Linux ] && getconf GNU_LIBC_VERSION >/dev/null 2>&1; then libc_target='-target native-native-gnu'; fi; zig test -lc $libc_target zig/backends/unix_listen.zig"
 test-release-gate = "bash tests/release-gate.sh"
 test-basic-service-http = "bash fixtures/tests/basic-service-http.sh"
 bench-lua-bridge = "bash bench/run.sh --mode=lua-bridge \"$@\""
@@ -37,6 +37,7 @@ test-all = "bash tests/run-all.sh && bash tests/build-api-native.sh && bash fixt
 test-fixture = "bash -c 'ROOT=$PWD; source tests/support/lua-env.sh && cd fixtures/apps/basic-service && run_ballad play partiture.lua'"
 test-web-standards = "bash fixtures/tests/web-standards.sh"
 test-websocket = "bash fixtures/tests/websocket.sh"
+test-lifecycle = "bash fixtures/tests/lifecycle.sh"
 test-streaming = "bash fixtures/tests/streaming.sh"
 test-multipart = "bash fixtures/tests/multipart.sh"
 test-capacity = "bash fixtures/tests/capacity.sh"

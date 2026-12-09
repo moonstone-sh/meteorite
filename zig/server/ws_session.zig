@@ -1,6 +1,10 @@
 //! One WebSocket connection served on its own thread (thread-per-connection
 //! strategy), plus the process-wide topic hub and heartbeat supervisor.
 //!
+//! A session is the server end of an upgraded request, or (`role = .client`)
+//! a connection this process opened (`ws_client.zig`): a client masks the
+//! frames it sends and refuses masked ones. Everything else is shared.
+//!
 //! The session reads frames through its own reader on the raw stream, never the
 //! HTTP reader, so request data that handlers still read (path, params, headers,
 //! all slices into the HTTP receive buffer) stays valid for the whole session.
@@ -130,6 +134,8 @@ pub const Session = struct {
     writer: *Io.Writer,
     spec: Spec,
     id: hub_mod.ConnectionId = 0,
+    /// `.client` for outgoing connections (ws_client.zig).
+    role: ws.Role = .server,
 
     send_mutex: Io.Mutex = .init,
     refs: std.atomic.Value(u32) = .init(1),
@@ -175,7 +181,9 @@ pub const Session = struct {
         return .{ .io = io, .stream = stream, .writer = writer, .spec = spec };
     }
 
-    fn deinitState(self: *Session) void {
+    /// Frees per-connection state (`end` does it; also for a session that
+    /// never began, such as an outgoing connection that failed).
+    pub fn deinitState(self: *Session) void {
         var it = self.state.iterator();
         while (it.next()) |e| {
             std.heap.smp_allocator.free(e.key_ptr.*);
@@ -217,11 +225,32 @@ pub const Session = struct {
         if (self.shut.load(.acquire) or self.close_sent) return error.ConnectionClosed;
         self.sending_since_ms.store(nowMs(self.io), .release);
         defer self.sending_since_ms.store(0, .release);
-        var header: [10]u8 = undefined;
-        self.writer.writeAll(ws.writeHeader(&header, opcode, true, payload.len)) catch return self.failSend();
-        self.writer.writeAll(payload) catch return self.failSend();
+        self.writeFrame(opcode, payload) catch return self.failSend();
         self.writer.flush() catch return self.failSend();
         if (opcode == .close) self.close_sent = true;
+    }
+
+    /// Writes one frame (the send lock held): plain from a server, masked
+    /// with a fresh key from a client.
+    fn writeFrame(self: *Session, opcode: ws.Opcode, payload: []const u8) !void {
+        if (self.role == .server) {
+            var header: [10]u8 = undefined;
+            try self.writer.writeAll(ws.writeHeader(&header, opcode, true, payload.len));
+            return self.writer.writeAll(payload);
+        }
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        var header: [14]u8 = undefined;
+        try self.writer.writeAll(ws.writeMaskedHeader(&header, opcode, true, payload.len, mask));
+        var chunk: [4096]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < payload.len) {
+            const n = @min(chunk.len, payload.len - offset);
+            @memcpy(chunk[0..n], payload[offset..][0..n]);
+            ws.unmask(chunk[0..n], mask, offset);
+            try self.writer.writeAll(chunk[0..n]);
+            offset += n;
+        }
     }
 
     fn failSend(self: *Session) error{ConnectionClosed} {
@@ -263,7 +292,11 @@ pub const Session = struct {
     }
 
     fn sink(self: *Session) hub_mod.Sink {
-        return .{ .ptr = self, .send = sinkSend, .retain = sinkRetain, .release = sinkRelease };
+        return .{ .ptr = self, .send = sinkSend, .retain = sinkRetain, .release = sinkRelease, .close = sinkClose };
+    }
+    fn sinkClose(ptr: *anyopaque, code: u16, reason: []const u8) void {
+        const self: *Session = @ptrCast(@alignCast(ptr));
+        self.close(code, reason);
     }
     fn sinkSend(ptr: *anyopaque, topic: []const u8, kind: ws.MessageKind, data: []const u8) anyerror!void {
         _ = topic;
@@ -276,11 +309,18 @@ pub const Session = struct {
     fn enqueue(self: *Session, kind: ws.MessageKind, data: []const u8) !void {
         if (data.len > self.spec.max_message_bytes) return error.MessageTooBig;
         if (self.shut.load(.acquire)) return error.ConnectionClosed;
-        var header: [10]u8 = undefined;
-        const head = ws.writeHeader(&header, if (kind == .text) .text else .binary, true, data.len);
+        const opcode: ws.Opcode = if (kind == .text) .text else .binary;
+        var header: [14]u8 = undefined;
+        var mask: [4]u8 = .{ 0, 0, 0, 0 };
+        if (self.role == .client) self.io.random(&mask);
+        const head = if (self.role == .client)
+            ws.writeMaskedHeader(&header, opcode, true, data.len, mask)
+        else
+            ws.writeHeader(header[0..10], opcode, true, data.len);
         const frame = try std.heap.smp_allocator.alloc(u8, head.len + data.len);
         @memcpy(frame[0..head.len], head);
         @memcpy(frame[head.len..], data);
+        if (self.role == .client) ws.unmask(frame[head.len..], mask, 0);
         var schedule = false;
         {
             self.outbox_mutex.lockUncancelable(self.io);
@@ -372,8 +412,7 @@ pub const Session = struct {
         if (!self.send_mutex.tryLock()) return; // a send is in progress; try next tick
         defer self.send_mutex.unlock(self.io);
         if (self.close_sent) return;
-        var header: [10]u8 = undefined;
-        self.writer.writeAll(ws.writeHeader(&header, .ping, true, 0)) catch return self.shutdown();
+        self.writeFrame(.ping, "") catch return self.shutdown();
         self.writer.flush() catch return self.shutdown();
         self.last_ping_ms.store(now, .release);
     }
@@ -402,7 +441,9 @@ pub const Session = struct {
         self.prefixed = .{ .leftover = leftover, .inner = &self.raw.interface };
         self.assembler = ws.Assembler.init(std.heap.smp_allocator, self.spec.max_message_bytes);
         errdefer self.assembler.deinit();
-        self.id = try hub().register(self.io, self.sink());
+        // An outgoing connection reserved its id when it was dialed.
+        if (self.id == 0) self.id = hub().reserveId();
+        try hub().registerAs(self.io, self.id, self.sink());
         errdefer hub().unregister(self.io, self.id);
         try Registry.add(self.io, self);
         handler.call(handler.ptr, self, .{ .kind = .open }) catch |err| {
@@ -434,9 +475,12 @@ pub const Session = struct {
                 127 => @as(usize, 8),
                 else => @as(usize, 0),
             };
-            const extra = length_bytes + 4;
+            // Client frames carry a 4-byte mask; a server's carry none (a
+            // masked one is refused by parseFrameHeader below).
+            const mask_bytes: usize = if (head[1] & 0x80 != 0) 4 else 0;
+            const extra = length_bytes + mask_bytes;
             self.prefixed.readExact(head[2 .. 2 + extra]) catch return .closed;
-            const header = (ws.parseHeader(head[0 .. 2 + extra], if (self.draining) std.math.maxInt(u63) else self.spec.max_frame_bytes) catch |err| {
+            const header = (ws.parseFrameHeader(head[0 .. 2 + extra], if (self.draining) std.math.maxInt(u63) else self.spec.max_frame_bytes, self.role) catch |err| {
                 if (self.draining) return .closed;
                 self.close(ws.closeCodeFor(err), @errorName(err));
                 self.close_event.close_code = ws.closeCodeFor(err);
@@ -453,7 +497,20 @@ pub const Session = struct {
             }).?;
             if (!self.draining and self.close_sent) self.draining = true; // the handler called ws:close
             if (self.draining) {
-                if (header.opcode == .close) return .closed;
+                if (header.opcode == .close) {
+                    // The peer answered a close this end started: report its
+                    // code, unless an error already chose one.
+                    if (self.close_event.close_code == 1006 and header.payload_len <= 125) {
+                        self.payload.resize(allocator, @intCast(header.payload_len)) catch return .closed;
+                        self.prefixed.readExact(self.payload.items) catch return .closed;
+                        if (header.masked) ws.unmask(self.payload.items, header.mask, 0);
+                        if (ws.parseClose(self.payload.items)) |c| {
+                            self.close_event.close_code = c.code orelse 1005;
+                            self.close_event.close_reason = c.reason;
+                        } else |_| {}
+                    }
+                    return .closed;
+                }
                 self.prefixed.discard(header.payload_len) catch return .closed;
                 continue;
             }
@@ -462,7 +519,7 @@ pub const Session = struct {
                 return .closed;
             };
             self.prefixed.readExact(self.payload.items) catch return .closed;
-            ws.unmask(self.payload.items, header.mask, 0);
+            if (header.masked) ws.unmask(self.payload.items, header.mask, 0);
             self.last_seen_ms.store(nowMs(self.io), .release);
 
             const event = self.assembler.feedFrame(header, self.payload.items) catch |err| {

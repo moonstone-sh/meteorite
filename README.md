@@ -235,6 +235,12 @@ Meteorite separates state by lifetime:
 
 Cross-request mutable state belongs inside capabilities, not inside `c`.
 
+Code that runs outside requests (start-up and shutdown hooks, timers, named
+tasks, and WebSockets the app opens itself) is declared on the app:
+`app:on_start`, `app:on_stop`, `app:every`, `app:after`, `app:task`,
+`app:ws_client`, with `ctx:after`, `ctx:every`, `ctx:cancel` and
+`ctx:ws_connect` at run time. See `docs/lifecycle.md`.
+
 The hybrid runner can invoke inline Lua routes without starting the Zig server:
 
 ```bash

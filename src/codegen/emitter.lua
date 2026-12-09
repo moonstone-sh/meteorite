@@ -281,6 +281,15 @@ local function build_partitions(graph, routes_text, graph_hash, mode, backend)
       lua_chunks[#lua_chunks + 1] = { id = plugin.id, path = lifted.runtime_path or lifted.chunk_path, hash = helpers.hash_text(read_file(lifted.chunk_path) or "") }
     end
   end
+  -- Lifecycle tasks (docs/lifecycle.md) count as Lua chunks: an edit reloads them.
+  for _, task in ipairs(graph.tasks or {}) do
+    local handler = task.handler or {}
+    if handler.kind == "inline_lua" and handler.lifted then
+      lua_chunks[#lua_chunks + 1] = { id = task.id, path = handler.lifted.runtime_path or handler.lifted.chunk_path, hash = helpers.hash_text(read_file(handler.lifted.chunk_path) or "") }
+    elseif handler.kind == "lua" then
+      lua_chunks[#lua_chunks + 1] = { id = task.id, path = handler.path, hash = helpers.hash_text(read_file(handler.source_path or handler.path) or "") }
+    end
+  end
   return {
     format = "codegen.partitions.v0",
     graph_hash = graph_hash,

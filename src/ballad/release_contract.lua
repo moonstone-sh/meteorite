@@ -120,6 +120,9 @@ local function lua_references(graph)
       add_lua_reference(refs, "Lua scoped plugin", plugin.id or plugin.kind or "plugin", plugin, "replace with a graph/Zig plugin or build with mode='hybrid'")
     end
   end
+  for _, task in ipairs(graph.tasks or {}) do
+    add_lua_reference(refs, "Lua lifecycle code", tostring(task.method) .. " " .. tostring(task.raw_path), task, "start-up hooks, timers, tasks and WebSocket clients run Lua: build with mode='hybrid'")
+  end
   return refs
 end
 

@@ -70,6 +70,10 @@ pub fn compile(comptime spec: anytype) type {
         const lua_runtime = if (@hasField(@TypeOf(spec), "lua_runtime")) spec.lua_runtime else lua_unavailable.Runtime;
         const dev_reload_enabled = std.mem.eql(u8, build_info.meteorite_mode, "dev") or std.mem.eql(u8, build_info.meteorite_mode, "hybrid_dev");
         const startup_log = @import("server/startup_log.zig").StartupLog(graph, backend, build_info, lua_runtime);
+        /// Start-up/shutdown hooks, timers, tasks and WebSocket clients (docs/lifecycle.md).
+        const lifecycle = @import("server/lifecycle.zig").Lifecycle(graph, lua_runtime, LifecycleExecutor);
+        const ws_client = @import("server/ws_client.zig");
+        const scheduler_jobs = @import("server/scheduler.zig");
         const graph_requires_lua = graphRequiresLua();
         const inline_lua_handlers = countHandlers(.inline_lua);
         const zig_handlers = countZigHandlers();
@@ -127,6 +131,10 @@ pub fn compile(comptime spec: anytype) type {
             signals.installHandlers();
 
             startup_log.print(config, graph_requires_lua, inline_lua_handlers, zig_handlers);
+
+            // Listening: start hooks, then timers (docs/lifecycle.md).
+            if (comptime lifecycle.enabled and event_loop) try EventLoop.start(io);
+            lifecycle.start(io);
 
             // The raw listening fd, used only to poll it alongside the
             // shutdown self-pipe in `signals.waitForAcceptable` -- it is
@@ -222,6 +230,8 @@ pub fn compile(comptime spec: anytype) type {
         /// itself (see `signals.zig`), so this can never hang the process.
         fn gracefulShutdown(io: Io) void {
             std.debug.print("Shutting down...\n", .{});
+            // Timers stop, stop hooks run, WebSocket clients close (docs/lifecycle.md).
+            lifecycle.stop(io);
             Pool.shutdown(io);
             var waited_ms: u64 = 0;
             while (waited_ms < graceful_shutdown_timeout_ms) {
@@ -231,6 +241,33 @@ pub fn compile(comptime spec: anytype) type {
             }
             std.debug.print("Shutdown: {d} request(s) still in flight after {d}ms; exiting anyway\n", .{ backend.snapshotCounters().inflight_current, graceful_shutdown_timeout_ms });
         }
+
+        /// Where lifecycle code runs (docs/lifecycle.md): under event_loop,
+        /// timers are jobs of the loop's workers and open client sessions are
+        /// parked like server sessions; otherwise lifecycle.zig keeps a small
+        /// task pool and clients keep their own thread.
+        const LifecycleExecutor = if (event_loop) struct {
+            pub fn submit(io: Io, job: scheduler_jobs.Job) void {
+                EventLoop.push(io, .{ .flush = .{ .ptr = job.ptr, .run = job.run } });
+            }
+
+            pub fn adoptClient(client: *ws_client.Client) void {
+                EventLoop.adoptClient(client);
+            }
+
+            /// Session.Scheduler of a parked client: a worker writes its queue.
+            pub fn scheduleClient(ptr: *anyopaque) void {
+                const client: *ws_client.Client = @ptrCast(@alignCast(ptr));
+                client.retain();
+                EventLoop.push(client.io, .{ .flush = .{ .ptr = client, .run = flushClient } });
+            }
+
+            fn flushClient(ptr: *anyopaque) void {
+                const client: *ws_client.Client = @ptrCast(@alignCast(ptr));
+                client.session.flushOutbox();
+                client.release();
+            }
+        } else struct {};
 
         fn connectionThread(io: Io, request: *backend.Request) void {
             serveConnection(io, request) catch |err| {
@@ -365,6 +402,9 @@ pub fn compile(comptime spec: anytype) type {
                 parked: backend.Parked,
                 loop: u8,
                 ws: ?Handoff = null,
+                /// An outgoing WebSocket (docs/lifecycle.md): not counted
+                /// as an accepted connection.
+                client: bool = false,
                 /// In its loop's idle list (parked HTTP or IPC connection).
                 idle_prev: ?*Conn = null,
                 idle_next: ?*Conn = null,
@@ -584,7 +624,7 @@ pub fn compile(comptime spec: anytype) type {
                         .closed => {
                             pollers[conn.loop].remove(conn.socket());
                             session.end(session.ptr);
-                            backend.connectionEnded();
+                            if (!conn.client) backend.connectionEnded();
                             std.heap.smp_allocator.destroy(conn);
                         },
                     }
@@ -635,6 +675,42 @@ pub fn compile(comptime spec: anytype) type {
                     park(io, conn, false);
                     return;
                 }
+            }
+
+            /// An outgoing WebSocket that just opened (on its dial thread):
+            /// the loop parks it between messages like a server session.
+            fn adoptClient(client: *ws_client.Client) void {
+                const Owned = struct {
+                    fn step(ptr: *anyopaque) ws_session.Session.Step {
+                        const c: *ws_client.Client = @ptrCast(@alignCast(ptr));
+                        return c.session.step(true);
+                    }
+                    fn end(ptr: *anyopaque) void {
+                        ws_client.endParked(@ptrCast(@alignCast(ptr)));
+                    }
+                    fn buffered(ptr: *anyopaque) bool {
+                        const c: *ws_client.Client = @ptrCast(@alignCast(ptr));
+                        return c.session.hasBuffered();
+                    }
+                };
+                // Frames that came with the handshake response are handled
+                // here, before the socket is first armed.
+                if (client.session.hasBuffered() and client.session.step(true) == .closed) return ws_client.endParked(client);
+                const conn = std.heap.smp_allocator.create(Conn) catch {
+                    client.session.close(websocket.CloseCode.internal_error, "");
+                    return ws_client.endParked(client);
+                };
+                conn.* = .{
+                    .parked = .{ .stream = client.stream.? },
+                    .loop = @intCast(next_loop.fetchAdd(1, .monotonic) % loop_count),
+                    .ws = .{ .ptr = client, .step = Owned.step, .end = Owned.end, .buffered = Owned.buffered },
+                    .client = true,
+                };
+                pollers[conn.loop].arm(conn.socket(), conn, true) catch {
+                    std.heap.smp_allocator.destroy(conn);
+                    client.session.close(websocket.CloseCode.internal_error, "");
+                    return ws_client.endParked(client);
+                };
             }
 
             /// A WebSocket session owned by the event loop. Freed when the

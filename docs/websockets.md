@@ -170,6 +170,18 @@ The server's read and idle timeouts (`-Dfast-http-read-timeout-ms`,
 request only; once upgraded, a session is governed by `idle_timeout_ms` and
 `ping_interval_ms` above.
 
+## Client connections
+
+An app can open WebSockets itself: `app:ws_client(name, opts, handler)`
+declares the handler and limits, `ctx:ws_connect(name, "ws://host:port/path")`
+opens one from any handler, hook or timer. Its events have the shape above
+(`open`, `message`, `close`), plus `error` (with `ws.error`) when the
+connection could not be made, always followed by `close` with `1006`. Limits
+are the route options of this page, with `max_connections` per client
+declaration and a `connect_timeout_ms`. `ctx:ws_send(id, data[, kind])` and
+`ctx:ws_close(id[, code, reason])` reach any WebSocket by id, server sessions
+included. Only `ws://`. See docs/lifecycle.md.
+
 ## Testing
 
 `moon run test-websocket` (`fixtures/tests/websocket.sh`) builds

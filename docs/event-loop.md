@@ -24,7 +24,9 @@ zig build install-server -Dbackend=fast_http \
 - **WebSocket sessions** are parked between messages. A worker handles the
   frames that arrived, runs the handler for each event (Lua handlers stay
   synchronous) and parks the session. Heartbeats and timeouts are unchanged
-  (one supervisor thread for all sessions).
+  (one supervisor thread for all sessions). Outgoing WebSockets
+  (`ctx:ws_connect`, docs/lifecycle.md) are parked the same way once open;
+  timers and tasks run as jobs of the same workers.
 - **Publishing** to a topic never waits on a subscriber: messages for an
   event-loop session go into its queue and a worker writes them. A
   subscriber more than 256 messages or 4 MiB behind is disconnected (clients

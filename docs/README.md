@@ -13,6 +13,7 @@ historical archive material.
 - `benchmarks.md` — benchmark methodology, scripts, and result interpretation.
 - `ipc-unix-socket.md` — Unix-socket IPC backends (`ipc_unixsocket`, `ipc_unixsocket_http`): concurrency, peer credentials, usage notes.
 - `websockets.md` — WebSocket routes (`app:ws`), the `ctx.ws` API, topics and `ctx:publish`, limits, heartbeats and backend support.
+- `lifecycle.md` — start-up and shutdown hooks (`app:on_start`, `app:on_stop`), timers (`app:every`, `app:after`, `ctx:after`, `ctx:every`), named tasks and outgoing WebSockets (`app:ws_client`, `ctx:ws_connect`).
 - `streaming.md` — streamed responses (`ctx:stream`, `ctx:send_file`), Server-Sent Events (`ctx:sse`), disconnects and backpressure.
 - `event-loop.md` — the `event_loop` connection strategy: how it works, choosing a strategy, measurements.
 - `unix-socket.md` — `fast_http` on a Unix-domain socket (a named pipe on Windows) alongside (or instead of) TCP; `ctx:peer()` for local clients.
