@@ -116,7 +116,8 @@ local function fake_http(method, base_url, path, opts)
   assert(base_url == "http://localhost:8888")
   assert(path == "/get-user-from-db")
   assert(opts.headers.authorization == "Bearer demo-token-for-db")
-  assert(opts.body.id == "1" or opts.body.id == "2")
+  -- m.u64() params are numbers (docs/typed-route-contexts.md)
+  assert(opts.body.id == 1 or opts.body.id == 2)
   return {
     status = 200,
     headers = { ["content-type"] = "application/json" },
@@ -125,10 +126,10 @@ local function fake_http(method, base_url, path, opts)
 end
 local first = hybrid.invoke(app, { method = "GET", path = "/users/1" }, { store = store, http_request = fake_http })
 local second = hybrid.invoke(app, { method = "GET", path = "/users/2" }, { store = store, http_request = fake_http })
-assert(first.body:find('"id":"1"', 1, true))
-assert(first.body:find('"echo":{"id":"1"}', 1, true))
-assert(second.body:find('"id":"2"', 1, true))
-assert(second.body:find('"echo":{"id":"2"}', 1, true))
+assert(first.body:find('"id":1', 1, true))
+assert(first.body:find('"echo":{"id":1}', 1, true))
+assert(second.body:find('"id":2', 1, true))
+assert(second.body:find('"echo":{"id":2}', 1, true))
 assert(requests == 2)
 assert(store.capabilities["auth.db"].refresh_count == 1, "auth token refresh should be capability-owned and cached")
 LUA
