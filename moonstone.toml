@@ -2,7 +2,7 @@ manifest_version = 2
 
 [package]
 name = "moonstone/meteorite"
-version = "0.9.0"
+version = "0.9.1"
 kind = "bin"
 description = "Moonstone-zig service compiler prototype"
 
@@ -34,7 +34,7 @@ dev = "lua src/cli/main.lua dev --mode hybrid_dev --backend fast_http --hybrid-p
 run = "zig build -Dgraph-input=fixtures/apps/showcase-service/src/main.lua -Dgraph-output=.meteorite/graph/current run"
 build-dev = "moon exec ballad -- play Dev_partiture.lua -- --mode hybrid_dev --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers"
 test-all = "bash tests/run-all.sh && bash tests/build-api-native.sh && bash fixtures/tests/ipc-backends.sh"
-test-fixture = "root=\"$PWD\"; cd fixtures/apps/basic-service && LUA_PATH=\"$root/src/ballad_plugin/?.lua;$root/src/ballad_plugin/?/init.lua;$root/src/?.lua;$root/src/?/init.lua;$root/../ballad/.moonstone/env/share/lua/5.1/?.lua;$root/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;$root/../ballad/src/?.lua;$root/../ballad/src/?/init.lua;;\" luajit \"$root/../ballad/src/main.lua\" play partiture.lua"
+test-fixture = "bash -c 'ROOT=$PWD; source tests/support/lua-env.sh && cd fixtures/apps/basic-service && run_ballad play partiture.lua'"
 test-web-standards = "bash fixtures/tests/web-standards.sh"
 test-websocket = "bash fixtures/tests/websocket.sh"
 test-streaming = "bash fixtures/tests/streaming.sh"

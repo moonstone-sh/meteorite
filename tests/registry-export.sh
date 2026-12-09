@@ -3,10 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REGISTRY_ROOT="$ROOT/dist/registry/meteorite"
-LUA_PROJECT_PATH="${ROOT}/src/ballad_plugin/?.lua;${ROOT}/src/ballad_plugin/?/init.lua;${ROOT}/src/?.lua;${ROOT}/src/?/init.lua;${ROOT}/../ballad/dist/ballad/libexec/ballad/lua/?.lua;${ROOT}/../ballad/dist/ballad/libexec/ballad/lua/?/init.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;${ROOT}/../ballad/src/?.lua;${ROOT}/../ballad/src/?/init.lua;;"
+source "$ROOT/tests/support/lua-env.sh"
 
 cd "$ROOT"
-if ! LUA_PATH="$LUA_PROJECT_PATH" luajit ../ballad/src/main.lua play partiture.lua \
+if ! run_ballad play partiture.lua \
   >/tmp/meteorite-registry-export.log 2>&1; then
   tail -n 160 /tmp/meteorite-registry-export.log >&2 || true
   exit 1

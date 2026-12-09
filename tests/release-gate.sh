@@ -16,7 +16,7 @@ require_command() {
   fi
 }
 
-for command in git zig luajit python3 tar zstd file lsof; do
+for command in git zig python3 tar zstd file lsof b3sum; do
   require_command "$command"
 done
 
@@ -24,6 +24,11 @@ if [[ ! -f "$ROOT/../ballad/src/main.lua" ]]; then
   echo "release gate: expected Ballad sibling checkout at $ROOT/../ballad" >&2
   exit 1
 fi
+
+# Ballad runs on its own synced interpreter and the CLI on the project's
+# (tests/support/lua-env.sh); fail early, with the command to run, if either
+# environment is missing.
+(source "$ROOT/tests/support/lua-env.sh")
 
 cd "$ROOT"
 

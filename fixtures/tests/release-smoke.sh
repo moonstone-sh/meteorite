@@ -7,7 +7,7 @@ if command -v pkg-config >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LUA_PROJECT_PATH="${ROOT}/src/ballad_plugin/?.lua;${ROOT}/src/ballad_plugin/?/init.lua;${ROOT}/src/?.lua;${ROOT}/src/?/init.lua;${ROOT}/../ballad/dist/ballad/libexec/ballad/lua/?.lua;${ROOT}/../ballad/dist/ballad/libexec/ballad/lua/?/init.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?.lua;${ROOT}/../ballad/.moonstone/env/share/lua/5.1/?/init.lua;${ROOT}/../ballad/src/?.lua;${ROOT}/../ballad/src/?/init.lua;;"
+source "$ROOT/tests/support/lua-env.sh"
 
 cd "$ROOT"
 source "$(dirname "${BASH_SOURCE[0]}")/cleanup.sh"
@@ -52,7 +52,7 @@ LUA
 set +e
 (
   cd "$ROOT"
-  LUA_PATH="$LUA_PROJECT_PATH" luajit ../ballad/src/main.lua play "$missing_static_root/partiture.lua" \
+  run_ballad play "$missing_static_root/partiture.lua" \
     >/tmp/meteorite-release-missing-static.log 2>&1
 )
 missing_static_status=$?
@@ -66,7 +66,7 @@ grep -q 'site/dist/missing.txt' /tmp/meteorite-release-missing-static.log
 
 (
   cd "$ROOT/fixtures/apps/static-site"
-  LUA_PATH="$LUA_PROJECT_PATH" luajit "$ROOT/../ballad/src/main.lua" play partiture.lua
+  run_ballad play partiture.lua
 ) >/tmp/meteorite-release-smoke-ballad.log
 
 test -x fixtures/apps/static-site/dist/release/bin/server
@@ -242,7 +242,7 @@ fi
 cleanup_port
 restore_static_source
 
-LUA_PATH="$LUA_PROJECT_PATH" luajit <<'LUA'
+run_ballad_lua - <<'LUA'
 local release_assets = require("ballad.release_assets")
 local graph = require("ballad.graph")
 local tmp = os.getenv("TMPDIR") or "/tmp"
