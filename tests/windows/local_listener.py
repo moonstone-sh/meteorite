@@ -247,12 +247,23 @@ def wait_ready(server, path, target='/health'):
     raise AssertionError(('pipe never answered', last, server.output()))
 
 
-def pipe_gone(path):
-    try:
-        open(path, 'r+b', buffering=0).close()
-        return False
-    except OSError as error:
-        return getattr(error, 'winerror', None) == 2
+def pipe_gone(path, seconds=5):
+    """(gone, detail): the pipe name no longer opens (ERROR_FILE_NOT_FOUND).
+
+    Waits a little, since the last instance can outlive the process exit by a
+    moment, and reports what it last saw so a failure says why."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            open(path, 'r+b', buffering=0).close()
+            detail = 'pipe still opens'
+        except OSError as error:
+            if getattr(error, 'winerror', None) == 2:
+                return True, 'gone'
+            detail = f'winerror={getattr(error, "winerror", None)} {error!r}'
+        if time.monotonic() >= deadline:
+            return False, detail
+        time.sleep(.1)
 
 
 # --- The pipe's DACL ----------------------------------------------------------
@@ -297,10 +308,14 @@ def dacl_trustees(sddl):
 class OtherUser:
     """A temporary local account, impersonated on the calling thread."""
     name = 'mtpipe' + os.urandom(3).hex()
-    password = 'Mt-' + os.urandom(9).hex() + '!a1'
+    # 14 characters at most: for a longer password `net user /add` asks
+    # 'Do you want to continue (Y/N)?' and, with no console input, fails.
+    password = 'Mt-' + os.urandom(4).hex() + '!a1'
 
     def __init__(self):
-        subprocess.run(['net', 'user', self.name, self.password, '/add'], check=True, capture_output=True)
+        result = subprocess.run(['net', 'user', self.name, self.password, '/add'], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f'net user /add exited {result.returncode}: {(result.stdout + result.stderr).strip()[-400:]}')
         token = wintypes.HANDLE()
         # LOGON32_LOGON_NETWORK_CLEARTEXT, LOGON32_PROVIDER_DEFAULT
         if not advapi32.LogonUserW(self.name, '.', self.password, 8, 0, ctypes.byref(token)):
@@ -432,7 +447,7 @@ for strategy in ('threaded_probe', 'pool', 'event_loop'):
         raise
     finally:
         server.stop()
-    check(f'{strategy}: pipe gone after shutdown', pipe_gone(path))
+    check(f'{strategy}: pipe gone after shutdown', *pipe_gone(path))
 
 print('== peer policy: -Drequire-peer-credentials -Dpeer-allow-uid=0', flush=True)
 binary = build('main.lua', 'policy', extra=('-Drequire-peer-credentials=true', '-Dpeer-allow-uid=0'))
@@ -502,7 +517,7 @@ except BaseException:
     raise
 finally:
     server.stop()
-check('ipc_unixsocket_http: pipe gone after shutdown', pipe_gone(path))
+check('ipc_unixsocket_http: pipe gone after shutdown', *pipe_gone(path))
 
 print('== another local user', flush=True)
 try:
