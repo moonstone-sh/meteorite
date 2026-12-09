@@ -90,7 +90,7 @@ class Pipe:
                 return
             except OSError as error:
                 # 2: not created yet; 231: every instance busy.
-                if getattr(error, 'winerror', None) in (2, 231) and time.monotonic() < deadline:
+                if pipe_open_error(path) in (2, 231) and time.monotonic() < deadline:
                     time.sleep(.05)
                     continue
                 raise
@@ -254,13 +254,10 @@ def pipe_gone(path, seconds=5):
     moment, and reports what it last saw so a failure says why."""
     deadline = time.monotonic() + seconds
     while True:
-        try:
-            open(path, 'r+b', buffering=0).close()
-            detail = 'pipe still opens'
-        except OSError as error:
-            if getattr(error, 'winerror', None) == 2:
-                return True, 'gone'
-            detail = f'winerror={getattr(error, "winerror", None)} {error!r}'
+        code = pipe_open_error(path)
+        if code == 2:
+            return True, 'gone'
+        detail = 'pipe still opens' if code == 0 else f'CreateFileW error {code}'
         if time.monotonic() >= deadline:
             return False, detail
         time.sleep(.1)
@@ -278,6 +275,18 @@ advapi32.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWO
 advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
                                                                           ctypes.POINTER(wintypes.LPWSTR), ctypes.c_void_p]
 INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+
+def pipe_open_error(path):
+    """0 if the pipe opens for read/write, else the Win32 error CreateFileW sets.
+
+    Python's open() goes through the C runtime, which maps Win32 errors to errno
+    and leaves OSError.winerror unset, so it cannot tell 'denied' from 'gone'."""
+    handle = kernel32.CreateFileW(path, 0xC0000000, 0, None, 3, 0, None)  # GENERIC_READ|WRITE, OPEN_EXISTING
+    if handle == INVALID_HANDLE:
+        return ctypes.get_last_error()
+    kernel32.CloseHandle(handle)
+    return 0
 
 
 def pipe_dacl(path):
@@ -522,7 +531,7 @@ check('ipc_unixsocket_http: pipe gone after shutdown', *pipe_gone(path))
 print('== another local user', flush=True)
 try:
     other = OtherUser()
-except (OSError, subprocess.CalledProcessError) as error:
+except (OSError, RuntimeError) as error:
     other = None
     check('another local user could be created and logged on', False, repr(error))
 if other is not None:
@@ -533,12 +542,9 @@ if other is not None:
         try:
             wait_ready(server, path)
             with other:
-                try:
-                    open(path, 'r+b', buffering=0).close()
-                    refused = None
-                except OSError as error:
-                    refused = getattr(error, 'winerror', None)
-            check('default mode: another user cannot open the pipe', refused == 5, repr(refused))
+                refused = pipe_open_error(path)
+            check('default mode: another user cannot open the pipe (ERROR_ACCESS_DENIED)', refused == 5,
+                  'opened' if refused == 0 else f'CreateFileW error {refused}')
         finally:
             server.stop()
 
