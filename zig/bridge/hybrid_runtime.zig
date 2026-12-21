@@ -12,7 +12,7 @@ const lua_task = @import("lua_task.zig");
 
 const LUA_OK = lua_abi.LUA_OK;
 const pcall = lua_abi.pcall;
-const loadfile = lua_abi.loadfile;
+const lua_chunks = @import("lua_chunks.zig");
 const incLua = lua_stats.inc;
 const snapshotLuaStats = lua_stats.snapshot;
 const LuaStats = lua_stats.Stats;
@@ -52,7 +52,7 @@ pub const HybridLuaRuntime = struct {
         try setupLuaPackagePaths(L);
         installGlobalResponseHelpers(L);
 
-        if (loadfile(L, @ptrCast(handler.path.ptr)) != LUA_OK) {
+        if (lua_chunks.load(L, handler.path) != LUA_OK) {
             const err = c.lua_tolstring(L, -1, null);
             std.log.err("load handler {s}: {s}", .{ handler.path, err });
             incLua(&lua_stats.stats.lua_errors);
@@ -122,7 +122,7 @@ pub const HybridLuaRuntime = struct {
         installGlobalResponseHelpers(L);
 
         const plugin_path = if (@hasField(@TypeOf(handler), "chunk_path")) handler.chunk_path else handler.path;
-        if (loadfile(L, @ptrCast(plugin_path.ptr)) != LUA_OK) {
+        if (lua_chunks.load(L, plugin_path) != LUA_OK) {
             std.log.err("load plugin {s}: {s}", .{ plugin_path, c.lua_tolstring(L, -1, null) });
             incLua(&lua_stats.stats.lua_errors);
             return error.LuaRuntimeError;

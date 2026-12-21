@@ -29,7 +29,11 @@ run_variant() {
   local log="$OUT/lifecycle-$name.log"
   local sock="$OUT/$name.sock"
   : >"$log"
-  LIFECYCLE_PORT="$PORT" LIFECYCLE_LOG="$log" LIFECYCLE_SOCKET="$sock" "$OUT/server-$name" >"$OUT/server-$name.log" 2>&1 &
+  # LIFECYCLE_ELSEWHERE=1: run from an empty directory (an -Dembed-lua=true
+  # build needs no .meteorite/lua beside it, docs/EMBEDDED_LUA.md).
+  local cwd="$ROOT"
+  if [[ "${LIFECYCLE_ELSEWHERE:-}" == "1" ]]; then cwd="$OUT/elsewhere-$name"; mkdir -p "$cwd"; fi
+  (cd "$cwd" && LIFECYCLE_PORT="$PORT" LIFECYCLE_LOG="$log" LIFECYCLE_SOCKET="$sock" exec "$OUT/server-$name") >"$OUT/server-$name.log" 2>&1 &
   local pid=$!
   register_pid "$pid"
   for _ in $(seq 1 100); do
@@ -57,4 +61,11 @@ run_variant unix_threaded
 run_variant unix_pool -Dfast-http-strategy=pool -Dfast-http-workers=8
 run_variant unix_event_loop -Dfast-http-strategy=event_loop -Dfast-http-workers=8
 unset LIFECYCLE_UNIX
+# Embedded Lua (docs/EMBEDDED_LUA.md): the same checks with the server run
+# from an empty directory, so a handler read from disk would fail.
+export LIFECYCLE_ELSEWHERE=1
+run_variant embedded_threaded -Dembed-lua=true
+run_variant embedded_event_loop_optimized -Dembed-lua=true -Dfast-http-strategy=event_loop -Dfast-http-workers=8 -Dhybrid-profile=optimized
+run_variant embedded_pool_single_owner -Dembed-lua=true -Dfast-http-strategy=pool -Dfast-http-workers=8 -Dhybrid-profile=single_owner
+unset LIFECYCLE_ELSEWHERE
 echo "PASS: lifecycle acceptance"

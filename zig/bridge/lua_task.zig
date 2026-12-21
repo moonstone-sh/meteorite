@@ -6,6 +6,7 @@ const std = @import("std");
 const c_imports = @import("c_imports.zig");
 const c = c_imports.c;
 const lua_abi = @import("lua_abi.zig");
+const lua_chunks = @import("lua_chunks.zig");
 const lua_stats = @import("lua_stats.zig");
 const lua_vtable = @import("lua_vtable.zig");
 const lua_context = @import("lua_context.zig");
@@ -34,7 +35,7 @@ fn pushFunction(L: *c.lua_State, path: [:0]const u8) !void {
         return;
     }
     c.lua_pop(L, 1);
-    if (lua_abi.loadfile(L, path.ptr) != lua_abi.LUA_OK) {
+    if (lua_chunks.load(L, path) != lua_abi.LUA_OK) {
         std.log.err("load task {s}: {s}", .{ path, c.lua_tolstring(L, -1, null) });
         lua_stats.inc(&lua_stats.stats.lua_errors);
         c.lua_pop(L, 2);

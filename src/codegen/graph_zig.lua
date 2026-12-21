@@ -11,6 +11,66 @@ local function graph_nodes(graph)
   return graph.nodes or graph.routes or {}
 end
 
+--- A Zig string literal for any bytes: printable ASCII as is, everything
+--- else (newlines, tabs, UTF-8, `\\` and `"`) as `\xNN`, which Zig accepts in literals.
+---@param text string
+---@return string
+function graph_zig.zig_bytes(text)
+  local escaped = text:gsub('[^%w ]', function(c)
+    local byte = c:byte()
+    if byte < 32 or byte > 126 or c == "\\" or c == '"' then return ("\\x%02x"):format(byte) end
+    return c
+  end)
+  return '"' .. escaped .. '"'
+end
+
+--- The Lua files the server loads at run time, as `{ path, source }`: lifted
+--- inline handlers (routes, plugins, tasks) and `m.lua` files. `path` is
+--- what the runtime asks for, `source` the file the build reads now.
+---@param graph table
+---@return { path: string, source: string }[]
+function graph_zig.lua_chunk_files(graph)
+  local list, seen = {}, {}
+  local function add(path, source)
+    if not path or path == "" or seen[path] then return end
+    seen[path] = true
+    list[#list + 1] = { path = path, source = source or path }
+  end
+  local function handler_files(handler)
+    handler = handler or {}
+    if handler.kind == "inline_lua" and handler.lifted then
+      add(handler.lifted.runtime_path or handler.lifted.chunk_path, handler.lifted.chunk_path)
+    elseif handler.kind == "lua" then
+      add(handler.path or handler.module, handler.source_path or handler.path)
+    end
+  end
+  for _, route in ipairs(graph_nodes(graph)) do handler_files(route.handler) end
+  for _, plugin in ipairs(graph.plugins or {}) do handler_files(plugin.handler) end
+  for _, task in ipairs(graph.tasks or {}) do handler_files(task.handler) end
+  return list
+end
+
+--- `pub const embedded_lua`: with METEORITE_EMBED_LUA=1 (build_api's
+--- `embed_lua` option) every Lua file the server loads at run time, compiled
+--- in, so the binary runs from any working directory (docs/EMBEDDED_LUA.md);
+--- empty otherwise, and the runtime reads the files.
+---@param graph table
+---@param lines string[]
+---@param embed boolean
+function graph_zig.emit_embedded_lua(graph, lines, embed)
+  lines[#lines + 1] = "pub const EmbeddedLua = struct { path: []const u8, source: []const u8 };"
+  lines[#lines + 1] = "pub const embedded_lua = [_]EmbeddedLua{"
+  if embed then
+    for _, file in ipairs(graph_zig.lua_chunk_files(graph)) do
+      local source = helpers.read_file(file.source)
+      if not source then error("meteorite: can't embed " .. file.path .. ": can't read " .. file.source) end
+      lines[#lines + 1] = "    .{ .path = " .. helpers.zig_string(file.path) .. ", .source = " .. graph_zig.zig_bytes(source) .. " },"
+    end
+  end
+  lines[#lines + 1] = "};"
+  lines[#lines + 1] = ""
+end
+
 --- Emit the main graph.zig file.
 ---@param graph table  Normalized route graph
 ---@param output string  Output directory
@@ -172,6 +232,7 @@ function graph_zig.emit(graph, output)
     lines[#lines + 1] = "};"
   end
   lines[#lines + 1] = ""
+  graph_zig.emit_embedded_lua(graph, lines, os.getenv("METEORITE_EMBED_LUA") == "1")
   local variant_flavor = graph.lua_variant_flavor
   if variant_flavor then
     -- Read by zig/bridge/lua_bindings.zig: installs moonstone.variants'

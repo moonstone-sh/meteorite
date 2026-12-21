@@ -50,6 +50,11 @@ pub const Options = struct {
     peer_allow_gid: []const u8 = "",
     router_dispatch: []const u8 = "method_buckets",
     dev_events_path: []const u8 = "",
+    /// Compile the Lua files the server loads at run time (lifted inline
+    /// handlers, `m.lua` files, plugins, lifecycle tasks) into the binary, so
+    /// it runs from any working directory (docs/EMBEDDED_LUA.md). Edits then
+    /// need a rebuild: no hot reload of those files.
+    embed_lua: bool = false,
     native: NativeOptions = .{},
 };
 
@@ -235,6 +240,7 @@ pub fn addService(b: *std.Build, options: Options) Service {
         b.addSystemCommand(&.{ join(b, &.{ project_root, if (@import("builtin").os.tag == .windows) ".moonstone/env/bin/lua.exe" else ".moonstone/env/bin/lua" }), cli, "graph", project_graph_input, project_graph_output, mode, backend })
     else
         b.addSystemCommand(&.{ "moon", "exec", "--dev", "meteorite", "graph", graph_input, graph_output, mode, backend });
+    if (options.embed_lua) graph_step.setEnvironmentVariable("METEORITE_EMBED_LUA", "1");
     // The graph step picks flavor-tagged Lua handler files
     // (`handler@lua54.lua`) for the Lua this server embeds. Only the build
     // knows that flavor: the language of the archive it links and the
