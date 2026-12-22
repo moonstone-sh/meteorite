@@ -13,7 +13,7 @@ const lua_task = @import("lua_task.zig");
 
 const LUA_OK = lua_abi.LUA_OK;
 const pcall = lua_abi.pcall;
-const loadfile = lua_abi.loadfile;
+const lua_chunks = @import("lua_chunks.zig");
 const incLua = lua_stats.inc;
 const snapshotLuaStats = lua_stats.snapshot;
 const LuaStats = lua_stats.Stats;
@@ -132,7 +132,7 @@ pub const SingleOwnerHybridRuntime = struct {
 
     fn loadHandlerRef(comptime idx: usize, comptime chunk_path: []const u8, comptime replace: bool) !void {
         if (replace) c.luaL_unref(L.?, c.LUA_REGISTRYINDEX, refs[idx]);
-        if (loadfile(L.?, @ptrCast(chunk_path.ptr)) != LUA_OK) {
+        if (lua_chunks.load(L.?, chunk_path) != LUA_OK) {
             std.log.err("cached load handler {s}: {s}", .{ chunk_path, c.lua_tolstring(L.?, -1, null) });
             incLua(&lua_stats.stats.lua_errors);
             return error.LuaLoadFailed;
@@ -213,7 +213,7 @@ pub const SingleOwnerHybridRuntime = struct {
         const L2 = L.?;
 
         const plugin_path = if (@hasField(@TypeOf(handler), "chunk_path")) handler.chunk_path else handler.path;
-        if (loadfile(L2, @ptrCast(plugin_path.ptr)) != LUA_OK) {
+        if (lua_chunks.load(L2, plugin_path) != LUA_OK) {
             std.log.err("cached load plugin {s}: {s}", .{ plugin_path, c.lua_tolstring(L2, -1, null) });
             incLua(&lua_stats.stats.lua_errors);
             return error.LuaRuntimeError;
