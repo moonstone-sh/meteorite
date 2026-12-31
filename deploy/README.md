@@ -3,7 +3,7 @@
 This recipe packages an already-built Meteorite release directory. Build the release first, then use `dist/release` as the Docker build context so source files, `.moonstone/env`, graph caches, and host paths are not sent to Docker.
 
 ```bash
-moon run release
+moon run scripts/release.lua
 python3 -m json.tool dist/release/meteorite-release.json >/dev/null
 
 docker build \

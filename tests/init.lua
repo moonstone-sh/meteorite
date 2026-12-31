@@ -70,10 +70,10 @@ test "meteorite init augments an empty Moonstone host with canonical tools" (fun
   end
   test.assert_true(updated:find('[dependencies.tool]', 1, true) == nil)
   test.assert_true(updated:find('role = "dev"', 1, true) ~= nil)
-  test.assert_true(updated:find('[scripts]', 1, true) ~= nil)
-  test.assert_true(updated:find('dev = "lua Watch_supervisor.lua', 1, true) ~= nil)
-  test.assert_true(updated:find('build = "moon exec ballad -- play Dev_partiture.lua', 1, true) ~= nil)
-  test.assert_true(updated:find('check = "moon exec ballad -- play Check_partiture.lua', 1, true) ~= nil)
+  test.assert_true(updated:find('[scripts]', 1, true) == nil)
+  test.assert_true(read_file(target .. "/scripts/dev.lua"):find('moon run Watch_supervisor.lua', 1, true) ~= nil)
+  test.assert_true(read_file(target .. "/scripts/build.lua"):find('moon exec -- ballad play Dev_partiture.lua', 1, true) ~= nil)
+  test.assert_true(read_file(target .. "/scripts/check.lua"):find('moon exec -- ballad play Check_partiture.lua', 1, true) ~= nil)
   local build_file = read_file(target .. "/build.zig")
   test.assert_true(build_file:find("meteorite/zig/build_api.zig", 1, true) ~= nil)
   test.assert_true(build_file:find("meteorite.addService", 1, true) ~= nil)
@@ -96,12 +96,12 @@ test "meteorite init preserves existing Moonstone scripts" (function()
     'version = "0.1.0"',
     'kind = "script"',
     "",
-    "[scripts]",
-    "# The user owns this entrypoint and its note.",
-    'dev = "echo user-owned-dev"',
-    "",
   }, "\n"))
   manifest:close()
+  assert(os.execute("mkdir -p " .. string.format("%q", target .. "/scripts")))
+  local user = assert(io.open(target .. "/scripts/dev.lua", "wb"))
+  user:write("print('user-owned-dev')")
+  user:close()
 
   init.run({ "init", target, "--no-sync" }, {
     print_help = function() end,
@@ -113,10 +113,9 @@ test "meteorite init preserves existing Moonstone scripts" (function()
   })
 
   local updated = read_file(manifest_path)
-  test.assert_true(updated:find("# The user owns this entrypoint and its note.", 1, true) ~= nil)
-  test.assert_true(updated:find('dev = "echo user-owned-dev"', 1, true) ~= nil)
-  test.assert_true(updated:find('build = "moon exec ballad -- play Dev_partiture.lua', 1, true) ~= nil)
-  test.assert_true(updated:find('check = "moon exec ballad -- play Check_partiture.lua', 1, true) ~= nil)
+  test.assert_eq(read_file(target .. "/scripts/dev.lua"), "print('user-owned-dev')")
+  test.assert_true(read_file(target .. "/scripts/build.lua"):find('moon exec -- ballad play Dev_partiture.lua', 1, true) ~= nil)
+  test.assert_true(read_file(target .. "/scripts/check.lua"):find('moon exec -- ballad play Check_partiture.lua', 1, true) ~= nil)
   test.assert_true(read_file(target .. "/build.zig"):find("meteorite.addService", 1, true) ~= nil)
   test.assert_true(read_file(target .. "/build.zig.zon"):find(".fingerprint = 0x", 1, true) ~= nil)
 

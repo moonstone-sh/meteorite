@@ -57,7 +57,7 @@ On other systems (Windows) `event_loop` builds and runs as `pool`.
 
 ## Measurements
 
-`moon run test-capacity` (`fixtures/tests/capacity.sh`) holds 4000 idle
+`moon exec -- bash fixtures/tests/capacity.sh` holds 4000 idle
 keep-alive and 4000 idle WebSocket connections with 4 workers and checks
 that the server's thread count does not change, that new requests are still
 answered at once, that parked connections are served again, that one

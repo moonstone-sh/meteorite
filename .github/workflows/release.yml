@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/moonstone
-          ref: 6240fc47de7ae5931194e6e60c5903d2e1b40ed5 # Moonstone 0.11.7
+          ref: ${{ vars.MOONSTONE_REF || '4c3e990b5488f2edc851454da6c8795d9f847db0' }}
           path: .ci/moonstone
       - uses: actions/checkout@v4
         with:

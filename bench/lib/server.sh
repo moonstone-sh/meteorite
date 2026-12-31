@@ -170,7 +170,7 @@ start_rust_actix() {
 start_openresty() {
   local label="openresty"
   echo "Starting OpenResty..."
-  /Users/extrordinaire/Workbench/user/moonstone/zig-out/bin/moon orbit exec openresty -- bash run.sh >"$OUT/${label}.log" 2>&1 &
+  moon -C "$BENCH_DIR/competitors/openresty" exec -- bash run.sh >"$OUT/${label}.log" 2>&1 &
   SERVER_PID=$!
   register_pid "$SERVER_PID"
   wait_for_server
@@ -181,7 +181,7 @@ start_openresty() {
 start_lapis_openresty() {
   local label="lapis-openresty"
   echo "Starting Lapis OpenResty..."
-  /Users/extrordinaire/Workbench/user/moonstone/zig-out/bin/moon orbit exec lapis-openresty -- bash run.sh >"$OUT/${label}.log" 2>&1 &
+  moon -C "$BENCH_DIR/competitors/lapis-openresty" exec -- bash run.sh >"$OUT/${label}.log" 2>&1 &
   SERVER_PID=$!
   register_pid "$SERVER_PID"
   wait_for_server
@@ -192,7 +192,7 @@ start_lapis_openresty() {
 start_lapis_cqueues() {
   local label="lapis-cqueues"
   echo "Starting Lapis cqueues..."
-  /Users/extrordinaire/Workbench/user/moonstone/zig-out/bin/moon orbit exec lapis-cqueues -- bash run.sh >"$OUT/${label}.log" 2>&1 &
+  moon -C "$BENCH_DIR/competitors/lapis-cqueues" exec -- bash run.sh >"$OUT/${label}.log" 2>&1 &
   SERVER_PID=$!
   register_pid "$SERVER_PID"
   wait_for_server
@@ -203,7 +203,7 @@ start_lapis_cqueues() {
 start_turbo() {
   local label="turbo"
   echo "Starting Turbo..."
-  /Users/extrordinaire/Workbench/user/moonstone/zig-out/bin/moon orbit exec turbo -- bash run.sh >"$OUT/${label}.log" 2>&1 &
+  moon -C "$BENCH_DIR/competitors/turbo" exec -- bash run.sh >"$OUT/${label}.log" 2>&1 &
   SERVER_PID=$!
   register_pid "$SERVER_PID"
   wait_for_server
@@ -214,7 +214,7 @@ start_turbo() {
 start_pegasus() {
   local label="pegasus"
   echo "Starting Pegasus..."
-  /Users/extrordinaire/Workbench/user/moonstone/zig-out/bin/moon orbit exec pegasus -- bash run.sh >"$OUT/${label}.log" 2>&1 &
+  moon -C "$BENCH_DIR/competitors/pegasus" exec -- bash run.sh >"$OUT/${label}.log" 2>&1 &
   SERVER_PID=$!
   register_pid "$SERVER_PID"
   wait_for_server

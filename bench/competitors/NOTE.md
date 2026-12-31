@@ -1,7 +1,7 @@
 # Lua-Based Competitors
 
 All five Lua-based competitors are implemented and wired into the main benchmark
-orchestrator (`bench/run.sh`) via `moon orbit exec <name>`.
+orchestrator (`bench/run.sh`) via `moon -C bench/competitors/<name> exec -- bash run.sh`.
 
 ## Competitor Summary
 
@@ -48,16 +48,15 @@ All competitors implement the full endpoint surface:
 
 ## Runtime Isolation
 
-All Lua competitors run inside Moonstone orbit environments (`moon orbit exec <name>`),
+All Lua competitors run inside independent Moonstone environments (`moon -C bench/competitors/<name> exec -- bash run.sh`),
 providing isolated LuaJIT runtime and Lua dependencies without polluting the parent
-project's Lua 5.4 environment. The orbit members are declared in the root
-`moonstone.toml` under `[[orbits.member]]`.
+project's Lua 5.4 environment. Each competitor has its own manifest.
 
 ## Note on LuaJIT vs Lua 5.4
 
 All Lua competitors except Pegasus use LuaJIT (Lua 5.1 ABI) because their
 frameworks (OpenResty, Lapis, Turbo) fundamentally require LuaJIT. Pegasus
-runs on stock Lua 5.4 since it has no hard LuaJIT dependency. Moonstone orbit
+runs on stock Lua 5.4 since it has no hard LuaJIT dependency. Moonstone project
 environments handle the runtime difference transparently.
 
 ## Known Issues (2026-07-06)

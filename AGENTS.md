@@ -40,7 +40,7 @@ Meteorite is a Moonstone package (`moonstone/meteorite`) and a Ballad plugin con
 
 - Meteorite's `moonstone.toml` declares `kind = "bin"` with runtime `lua@5.4`.
 - `moon sync` materializes `.moonstone/env/` with the Lua runtime and any dependencies.
-- Meteorite's CLI and Lua modules can run via `moon exec` or via `moon run <script>`.
+- Meteorite's CLI and Lua modules can run via `moon exec` or via `moon run <file.lua>`.
 - Moonstone's content-addressed store provides runtime and package artifacts, including **source provenance** (`source_payload_path`, `source_kind`) that Meteorite consumes for cross-target hybrid builds.
 
 ### Ballad
@@ -84,7 +84,7 @@ meteorite/
 │   ├── examples.md        ← Copyable app shapes (CRUD, etc.)
 │   ├── release-compiler-contract.md ← Release compiler contract and implementation status
 │   └── benchmarks.md      ← Benchmark methodology and results
-├── moonstone.toml         ← Package declaration + scripts
+├── moonstone.toml         ← Package declaration and dependencies
 ├── moonstone.lock         ← Pinned dependency versions
 ├── build.zig              ← Zig build driver (graph generation + server compilation)
 ├── partiture.lua          ← Ballad partiture for Meteorite registry export
@@ -154,7 +154,7 @@ meteorite/
 ├── fixtures/
 │   ├── README.md              ← Fixture standards and roles
 │   ├── apps/
-│   │   ├── showcase-service/  ← Default app for moon run graph/dev/build
+│   │   ├── showcase-service/  ← Default app for graph, dev and build scripts
 │   │   ├── basic-service/     ← Black-box acceptance fixture (routing, validators, body limits, Zig handlers)
 │   │   ├── hybrid-demo/       ← Inline Lua handlers, capabilities, hybrid invoke
 │   │   ├── scoped-plugins/    ← Scoped mounts, plugins, request-local state
@@ -228,7 +228,7 @@ meteorite build --mode hybrid
 meteorite build --mode release-static
 
 # Via moon run
-moon run build
+moon run scripts/build.lua
 ```
 
 ### Zig Version
@@ -255,20 +255,20 @@ meteorite invoke [input] [method] [path] [body]  # In-process route invocation
 meteorite help [command]                 # Show help
 ```
 
-### moon run Scripts (from moonstone.toml)
+### Project commands
 
 ```bash
-moon run graph              # Generate graph for showcase-service
-moon run dev                # Live reload dev server
-moon run build              # Build server to dist/server
-moon run run                # Build and run server
-moon run test-fixture       # Run basic-service Ballad partiture test
-moon run test-acceptance    # Full acceptance test suite (basic-service.sh)
-moon run test-release-smoke # Release export smoke test (release-smoke.sh)
-moon run bench              # Benchmark suite
-moon run bench:matrix       # Fast HTTP matrix benchmark
-moon run bench:hybrid       # Hybrid ladder benchmark
-moon run bench:lua-stability # Lua state stability benchmark
+moon run scripts/graph.lua              # Generate graph for showcase-service
+moon run scripts/dev.lua                # Live reload dev server
+moon run scripts/build.lua              # Build server to dist/server
+./dist/server                # Build and run server
+moon -C fixtures/apps/basic-service exec -- ballad play partiture.lua       # Run basic-service Ballad partiture test
+moon exec -- bash fixtures/tests/basic-service.sh    # Full acceptance test suite (basic-service.sh)
+moon exec -- bash fixtures/tests/release-smoke.sh # Release export smoke test (release-smoke.sh)
+moon exec -- bash bench/run.sh --mode=public              # Benchmark suite
+moon exec -- bash bench/run.sh --mode=smoke       # Benchmark smoke test
+moon exec -- bash bench/run.sh --mode=meteorite-app       # Meteorite app benchmark
+moon exec -- bash bench/run.sh --mode=lua-bridge # Lua bridge benchmark
 ```
 
 ---
@@ -332,10 +332,10 @@ meteorite routes --graph src/main.lua  # JSON
 
 ```bash
 moon sync                    # Materialize .moonstone/env/
-moon run dev                 # Start dev server with live reload
+moon run scripts/dev.lua                 # Start dev server with live reload
 ```
 
-### Dev Server (`meteorite dev` / `moon run dev`)
+### Dev Server (`meteorite dev` / `moon run scripts/dev.lua`)
 
 The dev supervisor (`src/cli/dev.lua`) is partition-aware:
 
@@ -376,15 +376,15 @@ luajit src/cli/main.lua invoke fixtures/apps/hybrid-demo/src/main.lua GET /devic
 
 ```bash
 # Full acceptance suite (routing, validators, body limits, capabilities, Zig handlers, error cases)
-moon run test-acceptance
+moon exec -- bash fixtures/tests/basic-service.sh
 # or: bash fixtures/tests/basic-service.sh
 
 # Release export smoke test (static site packaging, deploy-local copy, no source leaks)
-moon run test-release-smoke
+moon exec -- bash fixtures/tests/release-smoke.sh
 # or: bash fixtures/tests/release-smoke.sh
 
 # Ballad partiture test (graph generation + server build for basic-service fixture)
-moon run test-fixture
+moon -C fixtures/apps/basic-service exec -- ballad play partiture.lua
 
 # Unit tests (no moon needed)
 luajit tests/patterns.lua         # DFA pattern compiler tests
@@ -490,9 +490,9 @@ end)
 Run with:
 
 ```bash
-moon exec ballad -- play partiture.lua
+moon exec -- ballad play partiture.lua
 # or from meteorite repo:
-moon run release   # (if a release script is defined)
+moon run scripts/release.lua   # (if a release script is defined)
 ```
 
 Output: `dist/release/` containing `bin/server`, `meteorite-release.json`, static assets (if any), and hybrid Lua trees (if hybrid mode).
@@ -573,10 +573,10 @@ Uses `luarocks make` with `CC="zig cc -target <target>"` against the target-buil
 ## 10. Benchmarks
 
 ```bash
-moon run bench               # Default: 10s duration, concurrency 1/16/64
-moon run bench:matrix        # Fast HTTP backend matrix
-moon run bench:hybrid        # Hybrid ladder (incremental Lua handler load)
-moon run bench:lua-stability # Lua state stability under load
+moon exec -- bash bench/run.sh --mode=public               # Default: 10s duration, concurrency 1/16/64
+moon exec -- bash bench/run.sh --mode=smoke        # Benchmark smoke test
+moon exec -- bash bench/run.sh --mode=meteorite-app        # Meteorite app benchmark
+moon exec -- bash bench/run.sh --mode=lua-bridge # Lua bridge under load
 ```
 
 Benchmark scripts live in `bench/` and use `fixtures/apps/bench-service/` for endpoints. Results are written to `bench/results/` (gitignored except `.gitkeep`).
@@ -587,7 +587,7 @@ Tools used: `oha`, `wrk`, and custom Lua probes. See `docs/benchmarks.md` for me
 
 ## 11. Key Invariants
 
-1. **Never manually edit `.meteorite/graph/`** — it is generated by `emitter.emit()`. Regenerate with `meteorite graph` or `moon run graph`.
+1. **Never manually edit `.meteorite/graph/`** — it is generated by `emitter.emit()`. Regenerate with `meteorite graph` or `moon run scripts/graph.lua`.
 2. **Never manually edit `.moonstone/env/`** — use `moon sync`.
 3. **Generated Zig files are write-on-change** — the emitter only rewrites files whose content changed, so incremental edits touch only affected modules.
 4. **The graph is mode-agnostic** — Lua may build the graph in any mode; the mode only changes which runtime nodes the final graph may retain.
@@ -624,10 +624,10 @@ Then define `pub fn my_route(c: mt.ctx.my_route) !void` in `zig/handlers.zig`.
 ### Regenerate After Edits
 
 ```bash
-moon run graph    # regenerate graph
-moon run build    # rebuild server
+moon run scripts/graph.lua    # regenerate graph
+moon run scripts/build.lua    # rebuild server
 # or just:
-moon run dev      # live reload handles it
+moon run scripts/dev.lua      # live reload handles it
 ```
 
 ### Add a New Fixture

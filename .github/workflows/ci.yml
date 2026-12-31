@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/moonstone
-          ref: main
+          ref: ${{ vars.MOONSTONE_REF || '4c3e990b5488f2edc851454da6c8795d9f847db0' }}
           path: .ci/moonstone
       - uses: actions/checkout@v4
         with:
@@ -57,6 +57,6 @@ jobs:
           cd .ci/ballad
           moon sync --locked
       - name: Validate release gate
-        run: moon run test-release-gate
+        run: moon exec -- bash tests/release-gate.sh
       - name: Export release candidate with locked Ballad tool
         run: moon exec -- ballad play partiture.lua

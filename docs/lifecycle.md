@@ -168,7 +168,7 @@ once.
 
 ## Testing
 
-`moon run test-lifecycle` (`fixtures/tests/lifecycle.sh`) builds
+`moon exec -- bash fixtures/tests/lifecycle.sh` builds
 `fixtures/apps/lifecycle-service` for `threaded_probe`, `pool`, `event_loop`
 (also with the `optimized` and `single_owner` Lua profiles) and with the Unix
 listener next to TCP, and runs `fixtures/tests/lifecycle_client.py`: hook

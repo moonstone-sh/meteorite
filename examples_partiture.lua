@@ -21,7 +21,7 @@ return ballad.partiture(function(p)
   }
 
   for _, example in ipairs(examples) do
-    local export = moonstone.orbit(example.name):partiture(example.partiture):run({
+    local export = moonstone.child("fixtures/apps/" .. example.name, { name = example.name }):partiture(example.partiture):run({
       inputs = example.inputs,
       lua_paths = example.lua_paths,
       sync = "update",

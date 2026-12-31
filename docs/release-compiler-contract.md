@@ -214,7 +214,7 @@ Fixtures should be shaped like small public examples, not incidental local scrat
 - [x] Add `fixtures/README.md` with fixture goals, standards, and publication rules.
 - [x] Add fixture-local READMEs documenting purpose, coverage, and ownership.
 - [x] Split benchmark routes into `fixtures/apps/bench-service` so showcase stays demo-focused.
-- [x] Update benchmark scripts and root `moon run bench*` commands to use `bench-service`.
+- [x] Update benchmark scripts and root `moon exec -- bash bench/run.sh` commands to use `bench-service`.
 - [x] Remove committed fixture build outputs and ignore only fixture-root generated artifacts.
 
 ## Target Hybrid Build Flow

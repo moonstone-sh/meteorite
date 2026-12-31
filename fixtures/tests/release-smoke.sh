@@ -21,8 +21,8 @@ cleanup_port() {
 
 cleanup_port
 rm -rf fixtures/apps/static-site/dist fixtures/apps/static-site/.meteorite/release fixtures/apps/static-site/.meteorite/graph/static-site-basic-release
-if ! moon --orbit static-site sync --update >/tmp/meteorite-release-static-site-sync.log 2>&1; then
-  echo "release smoke: static-site orbit synchronization failed" >&2
+if ! moon -C fixtures/apps/static-site sync --update >/tmp/meteorite-release-static-site-sync.log 2>&1; then
+  echo "release smoke: static-site synchronization failed" >&2
   cat /tmp/meteorite-release-static-site-sync.log >&2
   exit 1
 fi

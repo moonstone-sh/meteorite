@@ -15,7 +15,7 @@ launcher to `lua src/cli/main.lua dev`: Lua's synchronous command execution can
 ignore a SIGINT sent only to the Lua PID, although terminal group signals and
 parent death are handled by the external supervisor.
 
-The repository's Ballad watcher follows the same contract through `moon run dev`
+The repository's Ballad watcher follows the same contract through `moon run scripts/dev.lua`
 or `sh scripts/watch.sh --mode hybrid_dev --backend fast_http`. Direct execution
 of `Watch_partiture.lua` or `src/cli/dev.lua` without a session owner is rejected.
 Ballad retains ownership of build caching and source reactions.
