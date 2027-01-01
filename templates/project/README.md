@@ -6,11 +6,11 @@ A minimal Meteorite service.
 
 ```bash
 moon sync
-moon run generate-graph
-moon run dev       # graph-aware live reload
-moon run build     # local dev binary at dist/server
-moon run run       # runs dist/server
-moon run release   # deploy directory at dist/release
+moon run scripts/graph.lua
+moon run scripts/dev.lua       # graph-aware live reload
+moon run scripts/build.lua     # local dev binary at dist/server
+./dist/server       # runs dist/server
+moon run scripts/release.lua   # deploy directory at dist/release
 meteorite help
 meteorite doctor
 ```
@@ -42,7 +42,7 @@ meteorite init . --with-zig
 
 ## Release Exports
 
-Production exports are owned by the Meteorite Ballad plugin on a per-app basis. `moon run release` runs `partiture.lua` and writes one deployable directory: `dist/release/`.
+Production exports are owned by the Meteorite Ballad plugin on a per-app basis. `moon run scripts/release.lua` runs `partiture.lua` and writes one deployable directory: `dist/release/`.
 
 ```lua
 local ballad = require("ballad")
@@ -69,4 +69,4 @@ Deploy with:
 dist/release/bin/server
 ```
 
-`dist/server` is only the local development binary from `moon run build`.
+`dist/server` is only the local development binary from `moon run scripts/build.lua`.

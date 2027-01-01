@@ -102,6 +102,6 @@ body, and the connection is closed afterwards.
 support multipart routes. The `ipc_unixsocket` backend does not: a
 multipart route fails the graph build with a diagnostic.
 
-Acceptance: `moon run test-multipart` (browser-style form, limits,
+Acceptance: `moon exec -- bash fixtures/tests/multipart.sh` (browser-style form, limits,
 malformed and aborted uploads, `100-continue`, a 64 MiB upload with bounded
 memory).

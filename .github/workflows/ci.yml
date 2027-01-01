@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/moonstone
-          ref: main
+          ref: ${{ vars.MOONSTONE_REF || '951e34b71c83eb3aa993a0e8e0a9dc25a3a8edec' }}
           path: .ci/moonstone
       - uses: actions/checkout@v4
         with:
@@ -46,17 +46,14 @@ jobs:
           moon sync
       - name: Prepare locked Ballad integration checkout
         run: |
-          ballad_version="$(awk '
-            /^\[\[package\]\]$/ { in_ballad = 0; next }
-            $0 == "name = \"moonstone/ballad\"" { in_ballad = 1; next }
-            in_ballad && /^version = / { value = $0; sub(/^version = "/, "", value); sub(/"$/, "", value); print value; exit }
-          ' moonstone.lock)"
-          test -n "$ballad_version"
+          ballad_version="$(python3 .github/locked-ballad.py x86_64-linux-gnu)"
           git -C .ci/ballad checkout --detach "v$ballad_version"
           ln -s "$GITHUB_WORKSPACE/.ci/ballad" "$GITHUB_WORKSPACE/../ballad"
-          cd .ci/ballad
-          moon sync --locked
+          # Build native test dependencies on this runner. The integration
+          # suite uses the checkout, while export uses the registry tool.
+          moon -C .ci/ballad sync --update
+          moon -C .ci/ballad sync --locked --offline
       - name: Validate release gate
-        run: moon run test-release-gate
+        run: moon exec -- bash tests/release-gate.sh
       - name: Export release candidate with locked Ballad tool
         run: moon exec -- ballad play partiture.lua

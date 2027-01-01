@@ -12,7 +12,7 @@ Use a global tool when you want `meteorite init` before a project exists:
 moon add --global --tool moonstone/meteorite
 moon exec --global meteorite init my-service --hybrid
 cd my-service
-moon run dev
+moon run scripts/dev.lua
 ```
 
 Or keep the generator inside a new project's locked tool closure:
@@ -22,8 +22,8 @@ mkdir my-service
 cd my-service
 moon init . --empty --name my-service
 moon add --tool moonstone/meteorite
-moon exec meteorite init . --hybrid
-moon run dev
+moon exec -- meteorite init . --hybrid
+moon run scripts/dev.lua
 ```
 
 `moon init --empty` gives Meteorite ownership of the application scaffold while
@@ -49,9 +49,9 @@ return app
 ```
 
 ```sh
-moon run dev       # watch and live-reload the generated service
-moon run build     # build the local server at dist/server
-moon run release   # materialize a deployable closure at dist/release
+moon run scripts/dev.lua       # watch and live-reload the generated service
+moon run scripts/build.lua     # build the local server at dist/server
+moon run scripts/release.lua   # materialize a deployable closure at dist/release
 ```
 
 The dev command stays in the foreground. Ctrl-C or Ctrl-D stops its compiler
@@ -82,7 +82,7 @@ flowchart LR
   class service effect
 ```
 
-Use `moon exec meteorite doctor` when a project needs an explicit check of its
+Use `moon exec -- meteorite doctor` when a project needs an explicit check of its
 tool, runtime, generated graph, and release configuration.
 
 ## Choose a release mode
@@ -124,10 +124,10 @@ flowchart LR
 
 ## Deploy the closure, not the source tree
 
-`moon run release` produces a directory meant to survive separation from the
+`moon run scripts/release.lua` produces a directory meant to survive separation from the
 working tree. Hybrid builds package only the Lua pieces the runtime must load;
 fixtures, Ballad state, Moonstone environments, generated build state, and
-unrelated orbit projects are not part of the deployed service.
+unrelated projects are not part of the deployed service.
 
 ```mermaid
 flowchart LR

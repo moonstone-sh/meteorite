@@ -184,7 +184,7 @@ included. Only `ws://`. See docs/lifecycle.md.
 
 ## Testing
 
-`moon run test-websocket` (`fixtures/tests/websocket.sh`) builds
+`moon exec -- bash fixtures/tests/websocket.sh` builds
 `fixtures/apps/websocket-service` for each strategy and runs
 `fixtures/tests/websocket_client.py`, a standard-library RFC 6455 client:
 echo, fragmentation, close codes, topics, limits, heartbeats, and abrupt

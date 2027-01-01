@@ -25,7 +25,15 @@ Meteorite lands.
 - `.meteorite/graph/current/` contains generated graph data and Zig bindings.
 - `partiture.lua` exports Meteorite itself as a Moonstone source package for the registry.
 
-## Local v0.1 Flow
+## Moonstone Next
+
+Use `moon run --list` to discover Lua files. From this checkout, `moon run scripts/graph.lua`
+uses the showcase service. Run `moon exec -- bash tests/run-all.sh` for the Lua suite.
+Examples are independent projects, so synchronize them explicitly with
+`moon -C fixtures/apps/basic-service sync`. The multi-example export in
+`examples_partiture.lua` requires Ballad with `moonstone.child` support.
+
+## Local project flow
 
 For a new app, keep Meteorite-specific project shape in Meteorite's CLI:
 
@@ -41,18 +49,18 @@ meteorite sync                     # explicitly update managed stubs and LuaLS c
 App examples live in `docs/examples.md`; they are intentionally not init templates. Native Unix-socket IPC notes live in `docs/ipc-unix-socket.md`; runnable Unix-socket examples live in `fixtures/examples/unix-socket/`.
 
 ```bash
-moon run generate-graph       # writes .meteorite/graph/current
-moon run build                # local dev binary at dist/server
+moon run scripts/graph.lua       # writes .meteorite/graph/current
+moon run scripts/build.lua                # local dev binary at dist/server
 ./dist/server
 ```
 
 For development, run the partition-aware supervisor:
 
 ```bash
-moon run dev
+moon run scripts/dev.lua
 ```
 
-`moon run dev` is a Ballad-owned watch and live-reload loop. It regenerates the graph, materializes the development binary, and restarts the server when watched inputs change. Ballad can reuse unchanged graph and build products from its cache, but the running server is a supervised effect rather than a cached product.
+`moon run scripts/dev.lua` is a Ballad-owned watch and live-reload loop. It regenerates the graph, materializes the development binary, and restarts the server when watched inputs change. Ballad can reuse unchanged graph and build products from its cache, but the running server is a supervised effect rather than a cached product.
 
 The dev command runs `Watch_partiture.lua` through Ballad's watcher plugin. Clingy owns the process group and terminal shutdown, Ballad owns polling and debounce, and Meteorite owns graph generation and the development binary. The direct `meteorite dev` supervisor can use an in-process Lua-only reload optimization, but the packaged watch recipe deliberately provides restart-safe live reload and does not promise state-preserving HMR. The future stateful-HMR design is documented in `docs/design/stateful-hmr-supervisor.md`; the concrete ownership and recovery contract is in [`docs/dev-lifecycle.md`](docs/dev-lifecycle.md). `scripts/guard.sh` remains an explicit manual recovery tool and is never run automatically by dev startup or shutdown.
 
@@ -74,13 +82,13 @@ server without regenerating it. Meteorite always watches the entrypoint,
 `dev_watch` is absent, still watches all of `src/` and the usual static roots.
 Overlapping paths are treated as graph inputs. This is restart behavior, not
 client HMR: a browser refresh is still needed to see the new page. The Ballad
-`moon run dev` watch recipe has its own source list and does not yet consume
+`moon run scripts/dev.lua` watch recipe has its own source list and does not yet consume
 this policy.
 
 For deployable output, use the app's Ballad partiture instead of `dist/server`:
 
 ```bash
-moon run release
+moon run scripts/release.lua
 dist/release/bin/server
 ```
 
@@ -131,7 +139,7 @@ max
 `partiture.lua` uses Ballad's `registry.source_package` to create a source-built Moonstone package under `dist/registry/meteorite`.
 
 ```bash
-moon exec ballad -- play partiture.lua
+moon exec -- ballad play partiture.lua
 ```
 
 The emitted source package keeps generated graph files, build outputs, Moonstone env files, and VCS metadata out of the archive.
@@ -163,7 +171,7 @@ return ballad.partiture(function(p)
 end)
 ```
 
-Run it with `moon run release`; deploy or copy only `dist/release/`, then start the app with `dist/release/bin/server`.
+Run it with `moon run scripts/release.lua`; deploy or copy only `dist/release/`, then start the app with `dist/release/bin/server`.
 
 Static and hybrid are release compiler validation modes over the same normalized graph. Lua may build the graph in either mode; static fails if the graph retains Lua runtime execution nodes. Hybrid may retain Lua handlers/plugins, records the retained-node contract in `meteorite-release.json`, and materializes target Lua plus target Lua modules for cross-target releases when Moonstone provides runtime/package source payloads. Same-host hybrid exports include the server binary, lifted inline chunks, external Lua handlers, and deploy-local `lua/<abi>` plus `lib/<abi>` package trees so `require(...)` works from inline isolates in the exported layout.
 

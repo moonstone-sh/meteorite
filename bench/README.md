@@ -58,29 +58,14 @@ From the Meteorite project root:
 
 ```bash
 # Public/fair comparison suite used for presentation numbers.
-moon run bench-public
+moon exec -- bash bench/run.sh --mode=public
 
 # Shorter version for local sanity checks.
-moon run bench-smoke
+moon exec -- bash bench/run.sh --mode=smoke
 
-# Default smoke-sized run through Moonstone scripts
-moon run bench
-moon run bench:matrix
-moon run bench:hybrid
-moon run bench:lua-stability
-
-# Trustworthy, publishable run (fails on Debug build or keepalive mismatch)
-bench/run.sh --mode release-static --strict-bench
-
-bench/run.sh --mode release-hybrid
-bench/run.sh --duration 60s --concurrency "1,8,32,128,256,512,1024" --strict-bench
-
-# Router dispatch A/B comparison: old full scan vs generated per-method buckets
-bench/run.sh --mode release-static --router-dispatch legacy_scan --out bench/results/router-legacy
-bench/run.sh --mode release-static --router-dispatch method_buckets --out bench/results/router-method-buckets
-bench/run.sh --mode release-static --router-dispatch static_fast_path --out bench/results/router-static-fast-path
-bench/run.sh --mode release-static --router-dispatch param_matchers --out bench/results/router-param-matchers
-python3 bench/compare.py bench/results/router-legacy bench/results/router-method-buckets bench/results/router-static-fast-path bench/results/router-param-matchers
+# Application and Lua bridge measurements
+moon exec -- bash bench/run.sh --mode=meteorite-app --meteorite-build-mode=release-static
+moon exec -- bash bench/run.sh --mode=lua-bridge
 ```
 
 The public suite includes Meteorite plus external baselines:

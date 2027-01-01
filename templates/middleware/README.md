@@ -10,7 +10,7 @@ meteorite doctor
 meteorite invoke src/main.lua GET /health
 meteorite invoke --json src/main.lua GET /api/me
 meteorite invoke --json -H "Authorization: Bearer dev" src/main.lua GET /api/me
-moon run dev
+moon run scripts/dev.lua
 ```
 
 Use this template when you want route groups with shared auth, tenant context, or observability hooks before the handler runs.

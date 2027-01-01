@@ -411,19 +411,29 @@ function handler_sync.sync_luarc(output)
   }, "\n"))
 end
 
-function handler_sync.moonstone_scripts(build_mode)
+-- Each task is an ordinary Lua file. Keep the child attached to the terminal
+-- for live reload and stream build diagnostics immediately.
+function handler_sync.project_scripts(build_mode)
   local release_mode = build_mode == "release-static" and "static" or "hybrid"
+  local function task(command)
+    return ('local ok, _, code = os.execute(%q)\nif not ok then os.exit(code or 1) end\n'):format(command)
+  end
+  local function play(file, mode)
+    local profile = mode == "static" and "" or " --hybrid-profile optimized"
+    return task("moon exec -- ballad play " .. file .. " -- --mode " .. mode
+      .. " --backend fast_http" .. profile .. " --router-dispatch param_matchers")
+  end
   return {
-    { key = "graph", command = "meteorite graph src/main.lua .meteorite/graph/current " .. tostring(build_mode or "hybrid") .. " fast_http" },
-    { key = "dev", command = "lua Watch_supervisor.lua --mode hybrid_dev --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers" },
-    { key = "build", command = "moon exec ballad -- play Dev_partiture.lua -- --mode hybrid_dev --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers" },
-    { key = "release", command = "moon exec ballad -- play partiture.lua -- --mode " .. release_mode .. " --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers" },
-    { key = "check", command = "moon exec ballad -- play Check_partiture.lua -- --mode " .. release_mode .. " --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers" },
-    { key = "check-release", command = "moon exec ballad -- play Check_partiture.lua -- --mode " .. release_mode .. " --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers" },
-    { key = "check-static", command = "moon exec ballad -- play Check_partiture.lua -- --mode static --backend fast_http --router-dispatch param_matchers" },
-
-    { key = "doctor", command = "meteorite doctor" },
-    { key = "invoke-health", command = "meteorite invoke --json src/main.lua GET /health" },
+    graph = task("moon exec -- meteorite graph src/main.lua .meteorite/graph/current "
+      .. (release_mode == "static" and "release-static" or "hybrid") .. " fast_http"),
+    dev = task("moon run Watch_supervisor.lua -- --mode hybrid_dev --backend fast_http --hybrid-profile optimized --router-dispatch param_matchers"),
+    build = play("Dev_partiture.lua", "hybrid_dev"),
+    release = play("partiture.lua", release_mode),
+    check = play("Check_partiture.lua", release_mode),
+    ["check-release"] = play("Check_partiture.lua", release_mode),
+    ["check-static"] = play("Check_partiture.lua", "static"),
+    doctor = task("moon exec -- meteorite doctor"),
+    ["invoke-health"] = task("moon exec -- meteorite invoke --json src/main.lua GET /health"),
   }
 end
 
@@ -449,11 +459,6 @@ function handler_sync.moonstone_manifest(name, build_mode)
     lines[#lines + 1] = "role = \"" .. dependency.role .. "\""
     lines[#lines + 1] = ""
   end
-  lines[#lines + 1] = "[scripts]"
-  for _, script in ipairs(handler_sync.moonstone_scripts(build_mode)) do
-    lines[#lines + 1] = script.key .. " = \"" .. script.command .. "\""
-  end
-  lines[#lines + 1] = ""
   return table.concat(lines, "\n")
 end
 

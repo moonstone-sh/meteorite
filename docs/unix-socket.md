@@ -191,7 +191,7 @@ bytes) and stays open holds a worker under `pool` (a thread under
 
 ## Testing
 
-`moon run test-unix-socket` (`fixtures/tests/unix-socket.sh`) builds
+`moon exec -- bash fixtures/tests/unix-socket.sh` builds
 `fixtures/apps/unix-service` for each strategy and runs
 `fixtures/tests/unix_socket_client.py`: the same routes over TCP and the
 socket, keep-alive, peer credentials, a local-only route, WebSocket echo,

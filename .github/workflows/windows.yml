@@ -16,25 +16,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/moonstone
-          ref: 6240fc47de7ae5931194e6e60c5903d2e1b40ed5 # Moonstone 0.11.7
+          ref: ${{ vars.MOONSTONE_REF || '951e34b71c83eb3aa993a0e8e0a9dc25a3a8edec' }}
           path: .ci/moonstone
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/clingy
-          ref: feat/windows-flavors
+          ref: a25fccc21e6c06b93cc6987e1d957ae3e3b4a41f
           path: .ci/clingy
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/ballad
-          ref: feat/windows-flavors
+          ref: dbfeaaabf4eca2d545417408e5c77d40a7840f09
           path: .ci/ballad
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
       - uses: actions/cache@v4
         with:
-          path: .zig-cache
-          key: moonstone-windows-7aaf173-zig016
+          path: .ci/moonstone/.zig-cache
+          key: moonstone-windows-951e34b-zig016
       - name: Build Moonstone
         working-directory: .ci/moonstone
         run: zig build

@@ -120,7 +120,7 @@ end
 --- in src/cli/dependencies.lua).
 init.host_dependencies = require("cli.dependencies").host
 
-local function apply_manifest_operations(target, build_mode, moon_bin)
+local function apply_manifest_operations(target, moon_bin)
   local export = capture(shell_quote(moon_bin) .. " -C " .. shell_quote(target) .. " manifest export --json 2>" .. shell.null .. "")
   local revision = export:match('"storage_revision":"([^"]+)"')
   if not revision then error("Moonstone manifest export did not return a storage revision") end
@@ -143,14 +143,6 @@ local function apply_manifest_operations(target, build_mode, moon_bin)
           operations[#operations + 1] = { kind = "set_dependency", dependency = existing }
         end
       end
-    end
-  end
-
-  for _, script in ipairs(cli_templates.moonstone_scripts(build_mode)) do
-    if not manifest_has_named_entry(export, "scripts", script.key) then
-      operations[#operations + 1] = { kind = "set_script", name = script.key, command = script.command }
-    else
-      print("Meteorite left user-owned Moonstone script `" .. script.key .. "` unchanged.")
     end
   end
 
@@ -209,7 +201,7 @@ function init.run(argv, config)
   if not read_file(manifest_path) then
     write_file(manifest_path, moonstone_manifest(name), opts.force)
   else
-    apply_manifest_operations(target, _G.METEORITE_INIT_BUILD_MODE, moon_bin)
+    apply_manifest_operations(target, moon_bin)
   end
   local partiture_path = path_join(target, "partiture.lua")
   if not read_file(partiture_path) then
@@ -228,6 +220,9 @@ function init.run(argv, config)
     ["Watch_supervisor.lua"] = cli_templates.watch_supervisor(),
     ["Check_partiture.lua"] = cli_templates.check_partiture(),
   }
+  for key, content in pairs(cli_templates.project_scripts(_G.METEORITE_INIT_BUILD_MODE)) do
+    generated_partitures["scripts/" .. key .. ".lua"] = content
+  end
   for relative_path, content in pairs(generated_partitures) do
     local path = path_join(target, relative_path)
     if relative_path == "build.zig" and generated_build then

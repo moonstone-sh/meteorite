@@ -14,5 +14,5 @@ if [ -n "$LIBTFFI" ]; then
   export TURBO_LIBTFFI="$LIBTFFI"
 fi
 
-# Run the app. Use `moon exec` so the orbit's LuaJIT binary is on PATH.
+# Run the app. Use `moon exec` so the project's LuaJIT binary is on PATH.
 exec moon exec -- luajit app.lua

@@ -15,7 +15,7 @@ Commands:
   status       show tracked and port-listening server processes
   cleanup      terminate stale tracked/listening Meteorite dev servers
   cleanup-sessions
-              terminate old moon run dev / dev.lua supervisors
+              terminate old moon run scripts/dev.lua / dev.lua supervisors
   handoff      cleanup old supervisors, then assert the dev port is free
   stop         alias for cleanup
   assert-free  cleanup, then fail if the dev port is still occupied
@@ -101,7 +101,7 @@ dev_session_pids() {
     -v exclude="$exclude" '
       /guard\.sh/ { next }
       /awk / { next }
-      /cli\/dev\.lua/ || /dev\.lua/ || /main\.lua dev/ || /meteorite dev/ || /moon run dev/ {
+      /cli\/dev\.lua/ || /dev\.lua/ || /main\.lua dev/ || /meteorite dev/ || /moon run scripts\/dev\.lua/ {
         pid=$1
         ppid=$2
         if (pid == self || pid == parent || pid == exclude) next

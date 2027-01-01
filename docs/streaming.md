@@ -156,7 +156,7 @@ that runs (or stays quiet) longer than them is not cut.
 
 ## Testing
 
-`moon run test-streaming` (`fixtures/tests/streaming.sh`) builds
+`moon exec -- bash fixtures/tests/streaming.sh` builds
 `fixtures/apps/stream-service` for each strategy and runs
 `fixtures/tests/streaming_client.py`: a 64 MiB file through a slow reader
 with the server's peak memory measured, HEAD, download names, chunked and

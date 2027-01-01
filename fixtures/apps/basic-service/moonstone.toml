@@ -11,8 +11,6 @@ name = "lua"
 version = "5.4"
 abi = "5.4"
 
-[scripts]
-"graph" = "moon exec meteorite graph src/main.lua .meteorite/graph/current release-static std_http"
 
 [[dependencies]]
 name = "moonstone/meteorite"
@@ -21,5 +19,5 @@ role = "tool"
 
 [[dependencies]]
 name = "moonstone/ballad"
-constraint = "^0.3.0"
+constraint = "^0.6.0"
 role = "tool"

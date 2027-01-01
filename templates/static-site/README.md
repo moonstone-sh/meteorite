@@ -6,9 +6,9 @@ A Meteorite static-site starter using `m.site()` for HTML fallbacks, immutable a
 
 ```bash
 moon sync
-moon run graph
-moon run build
-moon run run
+moon run scripts/graph.lua
+moon run scripts/build.lua
+./dist/server
 ```
 
 Routes are declared in Lua at build time, while files are served by the compiled Meteorite server.

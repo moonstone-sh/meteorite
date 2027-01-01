@@ -25,6 +25,3 @@ role = "runtime"
 name = "lua-cjson"
 constraint = "rocks:lua-cjson@*"
 role = "runtime"
-
-[scripts]
-hello = "lua -e 'print(\"Hello from OpenResty Orbit!\")'"

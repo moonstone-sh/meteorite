@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonstone-sh/moonstone
-          ref: 6240fc47de7ae5931194e6e60c5903d2e1b40ed5 # Moonstone 0.11.7
+          ref: ${{ vars.MOONSTONE_REF || '951e34b71c83eb3aa993a0e8e0a9dc25a3a8edec' }}
           path: .ci/moonstone
       - uses: actions/checkout@v4
         with:
@@ -53,14 +53,10 @@ jobs:
           export SQLITE_LIBDIR="$(pkg-config --variable=libdir sqlite3)"
           test -f "$SQLITE_INCDIR/sqlite3.h"
           moon sync
-      - name: Prepare locked Ballad integration checkout
+      - name: Select the matching Ballad publication verification script
         run: |
-          ballad_version="$(moon lock package get moonstone/ballad --json | jq -er '.package.version')"
-          test -n "$ballad_version"
+          ballad_version="$(python3 .github/locked-ballad.py x86_64-linux-gnu)"
           git -C .ci/ballad checkout --detach "v$ballad_version"
-          ln -s "$GITHUB_WORKSPACE/.ci/ballad" "$GITHUB_WORKSPACE/../ballad"
-          cd .ci/ballad
-          moon sync --locked
       - name: Export tagged project
         run: |
           moon exec -- ballad play partiture.lua
