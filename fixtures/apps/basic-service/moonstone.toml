@@ -19,5 +19,5 @@ role = "tool"
 
 [[dependencies]]
 name = "moonstone/ballad"
-constraint = "^0.3.0"
+constraint = "^0.6.0"
 role = "tool"

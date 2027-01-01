@@ -18,7 +18,7 @@ url = "https://github.com/moonstone-sh/meteorite"
 
 [[dependencies]]
 name = "moonstone/ballad"
-constraint = "^0.4.3"
+constraint = "^0.6.0"
 role = "tool"
 
 [[dependencies]]

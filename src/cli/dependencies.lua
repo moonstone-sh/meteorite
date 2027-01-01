@@ -6,7 +6,7 @@
 local version = require("cli.version")
 
 local dependencies = {
-  ballad = "^0.4.3",
+  ballad = "^0.6.0",
 }
 
 --- Host dependencies, in manifest order.
